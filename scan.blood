@@ -1,0 +1,219 @@
+namespace vaultgraph
+
+/// What one note says about the graph: raw link targets, tags without `#`, and its `created` date.
+pub struct Refs {
+    pub links: Vec<str>
+    pub tags: Vec<str>
+    pub created: Option<i64>
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date.
+priv fn days_of(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = yy / 400
+    let yoe = yy - era * 400
+    let mp = (m + 9) % 12
+    let doy = (153 * mp + 2) / 5 + d - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn digits(b: [u8], at: u64, n: u64) -> Option<i64> {
+    if at + n > b.len() { return .None }
+    let v: i64 = 0
+    for i in at..at + n {
+        if !is_digit(b[i]) { return .None }
+        v = v * 10 + (b[i] - '0').to_i64()
+    }
+    .Some(v)
+}
+
+/// The first `YYYY-MM-DD` or `YYYYMMDD` in `b`, as noon UTC in seconds. Noon keeps the calendar
+/// day the same in every American and European time zone.
+pub fn date_in(b: [u8]) -> Option<i64> {
+    for i in 0..b.len() {
+        if i > 0 && is_digit(b[i - 1]) { continue }
+        let .Some(y) = digits(b, i, 4) else { continue }
+        let sep: u64 = if i + 4 < b.len() && b[i + 4] == '-' { 1 } else { 0 }
+        let .Some(m) = digits(b, i + 4 + sep, 2) else { continue }
+        let d_at = i + 6 + sep * 2
+        if sep == 1 && (d_at > b.len() || b[d_at - 1] != '-') { continue }
+        let .Some(d) = digits(b, d_at, 2) else { continue }
+        if d_at + 2 < b.len() && is_digit(b[d_at + 2]) { continue }
+        if y < 1990 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31 { continue }
+        return .Some(days_of(y, m, d) * 86400 + 43200)
+    }
+    .None
+}
+
+priv fn text_of(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+priv fn hex(c: u8) -> Option<u8> {
+    if is_digit(c) { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+priv fn percent_decode(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() && hex(b[i + 1]) is .Some(h) && hex(b[i + 2]) is .Some(l) {
+            out.push_byte(h * 16 + l)
+            i += 3
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    text_of(out.view_of())
+}
+
+/// A link's target without its alias, heading or block reference.
+priv fn target_of(b: [u8]) -> str {
+    let end = b.len()
+    for i in 0..b.len() {
+        if b[i] == '|' || b[i] == '#' || b[i] == '^' {
+            end = i
+            break
+        }
+    }
+    if end > 0 && end < b.len() && b[end] == '|' && b[end - 1] == '\\' { end -= 1 }
+    text_of(b[0..end]).trim()
+}
+
+priv fn is_tag_byte(c: u8) -> bool {
+    is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-' || c == '/' || c >= 128
+}
+
+/// The end of the tag that starts at `at`, or `at` when there is none. All-digit tags don't count.
+priv fn tag_end(b: [u8], at: u64) -> u64 {
+    let i = at
+    let named = false
+    while i < b.len() && is_tag_byte(b[i]) {
+        if !is_digit(b[i]) { named = true }
+        i += 1
+    }
+    if named { i } else { at }
+}
+
+priv fn push_unique(mut v: Vec<str>, move s: str) {
+    if s.len() > 0 && !v.contains(s) { v.push(move s) }
+}
+
+priv fn scan_md_link(b: [u8], at: u64, mut links: Vec<str>) {
+    let end = b.find_byte(at, b.len(), ')')
+    if end >= b.len() { return }
+    let raw = b[at..end]
+    if raw.len() == 0 || raw[0] == '#' { return }
+    let s = percent_decode(raw)
+    if s.contains(":") || s.contains("\"") { return }
+    push_unique(mut links, target_of(s))
+}
+
+/// Links and tags in one line outside a code fence.
+priv fn scan_line(b: [u8], tags_too: bool, mut links: Vec<str>, mut tags: Vec<str>) {
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '`' {
+            let run = i
+            while run < b.len() && b[run] == '`' { run += 1 }
+            let n = run - i
+            let j = run
+            let close = run
+            while j < b.len() {
+                if b[j] != '`' { j += 1 } else {
+                    let from = j
+                    while j < b.len() && b[j] == '`' { j += 1 }
+                    if j - from == n {
+                        close = j
+                        break
+                    }
+                }
+            }
+            i = close
+        } else if c == '[' && i + 1 < b.len() && b[i + 1] == '[' {
+            let end = b.find(i + 2, b.len(), b"]]")
+            if end >= b.len() { return }
+            push_unique(mut links, target_of(b[i + 2..end]))
+            i = end + 2
+        } else if c == ']' && i + 1 < b.len() && b[i + 1] == '(' {
+            scan_md_link(b, i + 2, mut links)
+            i += 2
+        } else if tags_too && c == '#' && (i == 0 || b[i - 1] == ' ' || b[i - 1] == '\t') {
+            let end = tag_end(b, i + 1)
+            if end > i + 1 { push_unique(mut tags, text_of(b[i + 1..end])) }
+            i = if end > i + 1 { end } else { i + 1 }
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn push_tag_words(b: [u8], mut tags: Vec<str>) {
+    let i: u64 = 0
+    while i < b.len() {
+        let end = tag_end(b, i)
+        if end > i { push_unique(mut tags, text_of(b[i..end])) }
+        i = end + 1
+    }
+}
+
+priv fn starts(b: [u8], p: str) -> bool {
+    let q: [u8] = p
+    b.len() >= q.len() && b[0..q.len()].eq(q)
+}
+
+pub fn scan(src: [u8]) -> Refs {
+    let links: Vec<str> = []
+    let tags: Vec<str> = []
+    let created: Option<i64> = .None
+    let at: u64 = 0
+    let line_no: u64 = 0
+    let front = false
+    let in_tags = false
+    let fence: u8 = 0
+    while at < src.len() {
+        let start = at
+        let end = std.bytes.next_line(src, mut at)
+        let line = src[start..end]
+        line_no += 1
+        if line_no == 1 && line.eq(b"---") {
+            front = true
+            continue
+        }
+        if front {
+            if line.eq(b"---") {
+                front = false
+                continue
+            }
+            let item = line.len() > 0 && (line[0] == ' ' || line[0] == '-')
+            if starts(line, "tags:") {
+                in_tags = true
+                push_tag_words(line[5..], mut tags)
+            } else if in_tags && item {
+                let from: u64 = 0
+                while from < line.len() && (line[from] == ' ' || line[from] == '-') { from += 1 }
+                push_tag_words(line[from..], mut tags)
+            } else {
+                in_tags = false
+                if starts(line, "created:") { created = date_in(line) }
+                scan_line(line, false, mut links, mut tags)
+            }
+            continue
+        }
+        let lead: u64 = 0
+        while lead < line.len() && (line[lead] == ' ' || line[lead] == '\t' || line[lead] == '>') { lead += 1 }
+        let body = line[lead..]
+        let mark: u8 = if starts(body, "```") { '`' } else if starts(body, "~~~") { '~' } else { 0 }
+        if mark != 0 && (fence == 0 || fence == mark) {
+            fence = if fence == 0 { mark } else { 0 }
+            continue
+        }
+        if fence == 0 { scan_line(line, true, mut links, mut tags) }
+    }
+    Refs { links, tags, created }
+}

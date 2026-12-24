@@ -1,0 +1,156 @@
+namespace vaultgraph
+
+const MAGIC: [u8; 4] = b"VGRF"
+const VERSION: u8 = 1
+
+/// Frames during which notes arrive, then frames that only let the layout settle.
+pub const GROW_FRAMES: u64 = 600
+pub const REST_FRAMES: u64 = 60
+const STEPS: u64 = 6
+
+@derive(bind.Pack, std.Json, Eq)
+pub struct BakedNode {
+    pub label: str
+    /// 0 note, 1 tag, 2 link to a note that doesn't exist.
+    pub kind: u64
+    pub group: i64
+    pub birth: u64
+    pub time: i64
+}
+
+@derive(bind.Pack, std.Json, Eq, Copy)
+pub struct BakedEdge {
+    pub a: u64
+    pub b: u64
+    pub birth: u64
+}
+
+@derive(bind.Pack, std.Json, Eq)
+pub struct BakedGroup {
+    pub label: str
+    pub color: u64
+}
+
+@derive(bind.Pack, std.Json, Eq)
+pub struct Meta {
+    pub total: u64
+    pub grow: u64
+    /// Nodes alive in each frame. They are the first `counts[f]` of `nodes`.
+    pub counts: Vec<u64>
+    /// Stored integers per layout unit.
+    pub scale: u64
+    pub groups: Vec<BakedGroup>
+    pub nodes: Vec<BakedNode>
+    pub edges: Vec<BakedEdge>
+}
+
+/// The finished animation. `pos` is every frame in order, each `counts[f]` little-endian
+/// `(i16 x, i16 y)` pairs.
+@derive(bind.Pack, Eq)
+pub struct Baked {
+    pub meta: Meta
+    pub pos: Vec<u8>
+}
+
+pub fn encode(b: Baked) -> Vec<u8> {
+    let out: buf<u8> = std.buf.new<u8>()
+    for c in MAGIC { out.push(c) }
+    out.push(VERSION)
+    b.pack(mut out)
+    bind.derive.vec_from_buf(move out)
+}
+
+/// Refuses anything `encode` would not have written: a wrong header, a short file, trailing bytes,
+/// or indexes that point outside the graph.
+pub fn decode(bytes: [u8]) -> Baked fails { std.Malformed, bind.TooLarge } {
+    let r = bind.reader_with_limit(bytes, 1_073_741_824)?
+    bind.expect_header(bytes, mut r, MAGIC, VERSION)?
+    let b: Baked = bind.Pack.unpack(bytes, mut r)?
+    bind.finished(bytes, r)?
+    let n = b.meta.nodes.len()
+    let want: u64 = 0
+    for c in b.meta.counts {
+        if c > n { fail std.Malformed { at: 0 } }
+        want += c * 4
+    }
+    if want != b.pos.len() || b.meta.scale == 0 { fail std.Malformed { at: 0 } }
+    for e in b.meta.edges {
+        if e.a >= n || e.b >= n { fail std.Malformed { at: 0 } }
+    }
+    b
+}
+
+/// The neighbour each node is born beside: the other end of its first link to an older node.
+priv fn first_partner(g: Graph) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = []
+    for _ in 0..g.nodes.len() { out.push(.None) }
+    for e in g.edges {
+        let old = std.num.min(e.a, e.b)
+        let young = std.num.max(e.a, e.b)
+        if out[young] is .None { out[young] = .Some(old) }
+    }
+    out
+}
+
+pub fn bake(g: Graph, s: Settings, grow: u64, rest: u64) -> Baked needs { std.tasks.Tasks } {
+    let forces = Forces {}
+    let partner = first_partner(g)
+    let sim = Sim.new()
+    let counts: Vec<u64> = []
+    let frames: Vec<f32> = []
+    let edges_in: u64 = 0
+    for f in 0..grow + rest {
+        let until = if f + 1 >= grow { g.total } else { g.total * (f + 1) / grow }
+        let n = sim.pos.len() / 2
+        while n < g.nodes.len() && g.nodes[n].birth < until {
+            sim.add(partner[n])
+            n += 1
+        }
+        while edges_in < g.edges.len() && g.edges[edges_in].birth < until {
+            sim.connect(g.edges[edges_in])
+            edges_in += 1
+        }
+        let fade: f32 = if f < grow { 1.0 } else { 1.0 - (f - grow).to_f32() / rest.to_f32() }
+        for _ in 0..STEPS { sim.step(g.edges.view_of()[0..edges_in], forces, forces.alpha * fade) }
+        counts.push(n)
+        frames.append_copy(sim.pos)
+    }
+
+    let reach: f32 = 1.0
+    for v in frames { reach = std.f32.max(reach, v.abs()) }
+    let scale = std.num.clamp((32767.0 / reach).to_u64(), 1, 64)
+    let pos = std.bytes.Bytes.with_capacity(frames.len() * 2)
+    for v in frames { pos.push_u16_le(std.f32.round(v * scale.to_f32()).to_i16().to_u16()) }
+
+    let nodes: Vec<BakedNode> = []
+    for n in g.nodes {
+        let kind: u64 = match n.kind {
+            .Note => 0
+            .Tag => 1
+            .Missing => 2
+        }
+        nodes.push(BakedNode { label: n.label.clone(), kind, group: n.group, birth: n.birth, time: n.time })
+    }
+    let edges: Vec<BakedEdge> = []
+    for e in g.edges { edges.push(BakedEdge { a: e.a, b: e.b, birth: e.birth }) }
+    let groups: Vec<BakedGroup> = []
+    for q in s.groups { groups.push(BakedGroup { label: q.label.clone(), color: q.color }) }
+    Baked { meta: Meta { total: g.total, grow, counts, scale, groups, nodes, edges }, pos: std.bytes.Bytes.into_vec(move pos) }
+}
+
+/// The player page with the animation inside it: one file, no network.
+pub fn page(b: Baked) -> str {
+    // `<` only occurs inside JSON strings, so escaping it keeps a note title from closing the script.
+    let meta = std.json.encode(b.meta).replace("<", "\\u003c")
+    let n = std.enc.base64_encoded_len(b.pos.len(), .Standard)
+    let b64: Vec<u8> = Vec.filled(n, 0)
+    let _ = std.enc.base64_encode_into(b.pos, .Standard, mut b64.view_of_mut())
+    let parts = PAGE.split("@@DATA@@")
+    let out = std.bytes.Bytes.with_capacity(n + meta.len() + PAGE.len())
+    out.push_str(parts[0])
+    out.push_str(meta)
+    out.push_str("</script>\n<script id=\"pos\" type=\"text/plain\">")
+    out.push_bytes(b64)
+    out.push_str(parts[1])
+    std.bytes.Bytes.into_str_lossy(move out)
+}

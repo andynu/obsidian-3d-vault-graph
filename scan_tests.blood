@@ -1,0 +1,39 @@
+namespace vaultgraph
+
+test "wikilinks lose alias, heading and block" {
+    let r = scan("see [[a/B|alias]] and [[C#head]] ![[pic.png]] [[D^x]] [[T\\|z]] [[B2]] [[C]]")
+    assert std.text.join(r.links, ",") == "a/B,C,pic.png,D,T,B2"
+}
+
+test "markdown links are decoded and external ones ignored" {
+    let r = scan("[x](my%20note.md) [y](https://a.b/c.md) [z](#here) [m](mailto:q@x)")
+    assert std.text.join(r.links, ",") == "my note.md"
+}
+
+test "tags need a boundary and a non-digit" {
+    let r = scan("#one a#two #3 #four/five, # head\n## Sub\n")
+    assert std.text.join(r.tags, ",") == "one,four/five"
+}
+
+test "code is not scanned" {
+    let r = scan("`[[no]] #no` [[yes]]\n```sh\n#SBATCH [[no]]\n```\n#after\n")
+    assert std.text.join(r.links, ",") == "yes"
+    assert std.text.join(r.tags, ",") == "after"
+}
+
+test "frontmatter tags, links and created" {
+    let r = scan("---\ntags:\n  - to-read\n  - project\nup: \"[[Home]]\"\ncreated: 2024-12-18\n---\nbody")
+    assert std.text.join(r.tags, ",") == "to-read,project"
+    assert std.text.join(r.links, ",") == "Home"
+    assert (r.created ?? 0) == 1734523200
+    let inline = scan("---\ntags: [a, b]\n---\n")
+    assert std.text.join(inline.tags, ",") == "a,b"
+}
+
+test "dates in file names" {
+    assert (date_in("journal/2021/2021-10-24.md") ?? 0) == 1635076800
+    assert (date_in("meeting notes 20250825.md") ?? 0) == 1756123200
+    assert date_in("call 5555550123 now") is .None
+    assert date_in("2021-13-40") is .None
+    assert date_in("1970") is .None
+}

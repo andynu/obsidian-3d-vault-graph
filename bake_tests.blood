@@ -1,0 +1,57 @@
+namespace vaultgraph
+
+priv fn small() -> Graph {
+    let notes: Vec<Note> = [
+        Note { path: "a.md", time: 100, refs: scan("[[b]] #t </script>") },
+        Note { path: "b.md", time: 200, refs: scan("[[a]] [[c</script>]]") },
+        Note { path: "c.md", time: 300, refs: scan("[[b]]") },
+    ]
+    build(Vault { notes, attachments: Map.new() }, Settings.plain())
+}
+
+priv fn small_baked() -> Baked needs { std.tasks.Tasks } { bake(small(), Settings.plain(), 10, 3) }
+
+test "a baked file reads back unchanged, and baking is repeatable" {
+    provide { std.tasks.PoolTasks } {
+        let b = small_baked()
+        let bytes = encode(b)
+        assert decode(bytes)? == b
+        assert encode(small_baked()) == bytes
+        assert b.meta.counts.len() == 13
+        assert b.meta.counts[12] == b.meta.nodes.len()
+    }
+}
+
+priv fn refused(bytes: [u8]) -> bool {
+    try {
+        let _b = decode(bytes)?
+        false
+    } catch {
+        std.Malformed { .. } => true
+        bind.TooLarge { .. } => true
+    }
+}
+
+test "damaged files are refused" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = encode(small_baked())
+        assert !refused(bytes)
+        assert refused(bytes.view_of()[0..bytes.len() - 1])
+        assert refused(b"nope")
+        let longer = bytes.clone()
+        longer.push(0)
+        assert refused(longer)
+        let older = bytes.clone()
+        older[4] = 99
+        assert refused(older)
+    }
+}
+
+test "a note title cannot close the data script" {
+    provide { std.tasks.PoolTasks } {
+        let html = page(small_baked())
+        assert html.contains("c\\u003c/script>")
+        assert !html.contains("c</script>")
+        assert !html.contains("@@DATA@@")
+    }
+}

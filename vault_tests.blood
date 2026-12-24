@@ -1,0 +1,68 @@
+namespace vaultgraph
+
+const GRAPH: str = r#"{"search":"-path:skip -#daily","showTags":true,"hideUnresolved":false,"showOrphans":true,
+"colorGroups":[{"query":"path:proj  ","color":{"a":1,"rgb":255}},{"query":"","color":{"a":1,"rgb":7}}]}"#
+const APP: str = r#"{"userIgnoreFilters":["archive/"]}"#
+
+priv fn labels(g: Graph) -> str {
+    let out: Vec<str> = []
+    for n in g.nodes { out.push(n.label.clone()) }
+    std.text.join(out, " ")
+}
+
+priv fn edge_names(g: Graph) -> str {
+    let out: Vec<str> = []
+    for e in g.edges { out.push("${g.nodes[e.a].label}-${g.nodes[e.b].label}") }
+    std.text.join(out, " ")
+}
+
+priv fn sample(s: Settings) -> Graph needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("v/proj")?
+    std.sys.Fs.make_dir_all("v/archive")?
+    std.sys.Fs.make_dir_all("v/skip")?
+    std.sys.Fs.make_dir_all("v/.obsidian")?
+    std.sys.write_text("v/proj/2021-01-01 old.md", "[[New]] [[ghost]] [[pic.png]] #t")?
+    std.sys.write_text("v/2022-01-01 mid.md", "[[2021-01-01 old]] [[proj/2021-01-01 old]] [[gone]] #T")?
+    std.sys.write_text("v/New.md", "---\ncreated: 2023-01-01\n---\n[[2021-01-01 old]] [[New]]")?
+    std.sys.write_text("v/2020-01-01 diary.md", "#daily [[New]]")?
+    std.sys.write_text("v/archive/gone.md", "x")?
+    std.sys.write_text("v/skip/2020-01-01 s.md", "x")?
+    std.sys.write_text("v/.obsidian/2020-01-01 h.md", "x")?
+    std.sys.write_text("v/pic.png", "x")?
+    build(read_vault("v")?, s)
+}
+
+test "filters, resolution and birth order" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // MemFs files carry an epoch mtime, which would beat every other date.
+        let v = { let _g = sample(parse_settings(GRAPH, APP)?)?; read_vault("v")? }
+        for n in mut v.notes { n.time = note_time(n.path, n.refs.created, std.i64.MAX) }
+        let g = build(v, parse_settings(GRAPH, APP)?)
+        assert labels(g) == "2021-01-01 old ghost #t 2022-01-01 mid New"
+        assert edge_names(g) == "2021-01-01 old-ghost 2021-01-01 old-#t 2022-01-01 mid-2021-01-01 old 2022-01-01 mid-#t 2021-01-01 old-New"
+        for i in 1..g.nodes.len() { assert g.nodes[i - 1].birth <= g.nodes[i].birth }
+        for e in g.edges { assert e.birth >= g.nodes[e.a].birth && e.birth >= g.nodes[e.b].birth }
+        assert g.nodes[0].group == 0 && g.nodes[3].group == 1 && g.nodes[1].group == -1
+    }
+}
+
+test "orphans can be hidden" {
+    let mk = { let n = Note { path: "a.md", time: 1, refs: scan("[[b]]") }; n }
+    let notes: Vec<Note> = [Note { path: "0.md", time: 0, refs: scan("") }, mk, Note { path: "b.md", time: 2, refs: scan("") }]
+    let g = build(Vault { notes, attachments: Map.new() }, Settings { show_orphans: false, ..Settings.plain() })
+    assert labels(g) == "a b"
+    assert edge_names(g) == "a-b"
+}
+
+test "the earliest date wins" {
+    assert note_time("x/2021-10-24.md", .None, 1764300000) == 1635076800
+    assert note_time("x/2031-10-24.md", .None, 1764300000) == 1764300000
+    assert note_time("2019-01-01/plain.md", .Some(5), 9) == 5
+}
+
+test "unsupported search terms are reported" {
+    let bad: Vec<str> = []
+    let t = parse_terms("-path:a hello", mut bad)
+    assert t.len() == 1 && t[0].neg
+    assert std.text.join(bad, ",") == "hello"
+}

@@ -1,0 +1,117 @@
+namespace vaultgraph
+
+@derive(Copy, Eq)
+pub enum Field {
+    Path
+    File
+    Tag
+}
+
+/// One `path:x`, `file:x`, `#x` or `tag:x` search term, lowercased; `-` in front negates it.
+pub struct Term {
+    pub field: Field
+    pub text: str
+    pub neg: bool
+}
+
+pub struct Group {
+    pub label: str
+    pub color: u64
+    pub terms: Vec<Term>
+}
+
+/// The parts of Obsidian's `graph.json` and `app.json` that decide what the graph shows.
+pub struct Settings {
+    pub search: Vec<Term>
+    pub groups: Vec<Group>
+    pub ignored: Vec<str>
+    pub show_tags: bool
+    pub show_unresolved: bool
+    pub show_orphans: bool
+    pub unsupported: Vec<str>
+}
+
+pub fn Settings.plain() -> Settings {
+    Settings { search: [], groups: [], ignored: [], show_tags: true, show_unresolved: true, show_orphans: true, unsupported: [] }
+}
+
+priv fn term(field: Field, body: str, skip: u64, neg: bool) -> Term { Term { field, text: body[skip..].clone(), neg } }
+
+pub fn parse_terms(q: str, mut unsupported: Vec<str>) -> Vec<Term> {
+    let out: Vec<Term> = []
+    for word in q.split(" ") {
+        let w = std.text.lower(word.trim())
+        if w.is_empty() { continue }
+        let neg = w.starts_with("-")
+        let from: u64 = if neg { 1 } else { 0 }
+        let body: str = w[from..].clone()
+        if body.starts_with("path:") {
+            out.push(term(.Path, body, 5, neg))
+        } else if body.starts_with("file:") {
+            out.push(term(.File, body, 5, neg))
+        } else if body.starts_with("tag:#") {
+            out.push(term(.Tag, body, 5, neg))
+        } else if body.starts_with("#") {
+            out.push(term(.Tag, body, 1, neg))
+        } else {
+            unsupported.push(w.clone())
+        }
+    }
+    out
+}
+
+/// `#a` matches the tag `a` and anything nested under `a/`.
+priv fn tag_matches(tag: str, want: str) -> bool {
+    let t = std.text.lower(tag)
+    t == want || t.starts_with("$want/")
+}
+
+pub fn note_passes(terms: Vec<Term>, path: str, tags: Vec<str>) -> bool {
+    let low = std.text.lower(path)
+    for t in terms {
+        let hit = match t.field {
+            .Path => low.contains(t.text)
+            .File => leaf(low).contains(t.text)
+            .Tag => tags.any({ tag => tag_matches(tag, t.text) })
+        }
+        if hit == t.neg { return false }
+    }
+    true
+}
+
+pub fn tag_passes(terms: Vec<Term>, tag: str) -> bool {
+    for t in terms {
+        if t.field == .Tag && tag_matches(tag, t.text) == t.neg { return false }
+    }
+    true
+}
+
+pub fn parse_settings(graph: str, app: str) -> Settings fails { std.json.Bad } {
+    let unsupported: Vec<str> = []
+    let g = std.json.Cursor.new(graph)
+    let search = parse_terms(g.str_or("search", "")?, mut unsupported)
+    let groups: Vec<Group> = []
+    if g.opt_field("colorGroups")? is .Some(list) {
+        let it = list
+        while it.next_elem()? is .Some(e) {
+            let q = e.str_or("query", "")?
+            let color = e.field("color")?.u64_or("rgb", 0)?
+            let terms = parse_terms(q, mut unsupported)
+            groups.push(Group { label: q.trim(), color, terms })
+        }
+    }
+    let ignored: Vec<str> = []
+    if std.json.Cursor.new(app).opt_field("userIgnoreFilters")? is .Some(list) {
+        let it = list
+        while it.next_elem()? is .Some(e) { ignored.push(e.as_str()?) }
+    }
+    Settings {
+        search
+        groups
+        ignored
+        show_tags: g.bool_or("showTags", false)?
+        show_unresolved: !g.bool_or("hideUnresolved", false)?
+        show_orphans: g.bool_or("showOrphans", true)?
+        unsupported
+    }
+}

@@ -1,0 +1,232 @@
+namespace vaultgraph
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Note
+    Tag
+    Missing
+}
+
+pub struct Note {
+    pub path: str
+    pub time: i64
+    pub refs: Refs
+}
+
+pub struct Vault {
+    pub notes: Vec<Note>
+    /// Lowercased names of files that aren't notes: links to them are attachments, not graph nodes.
+    pub attachments: Map<str, bool>
+}
+
+/// `birth` counts the notes and links revealed before this one, which is how Obsidian's own
+/// timelapse steps. `time` is wall-clock seconds.
+pub struct Node {
+    pub label: str
+    pub kind: Kind
+    pub group: i64
+    pub birth: u64
+    pub time: i64
+}
+
+@derive(Copy)
+pub struct Edge {
+    pub a: u64
+    pub b: u64
+    pub birth: u64
+}
+
+/// Nodes and edges are both sorted by birth, so any moment in time is a prefix of each.
+pub struct Graph {
+    pub nodes: Vec<Node>
+    pub edges: Vec<Edge>
+    pub total: u64
+}
+
+priv fn stem(path: str) -> str {
+    let end = if std.text.lower(path).ends_with(".md") { path.len() - 3 } else { path.len() }
+    path[..end].clone()
+}
+
+pub fn leaf(path: str) -> str {
+    let b: [u8] = path
+    let from = b.len()
+    while from > 0 && b[from - 1] != '/' { from -= 1 }
+    path[from..].clone()
+}
+
+priv fn walk(root: str, rel: str, mut files: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.starts_with(".") { continue }
+        let p: str = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        if e.kind == .Dir { walk(root, p, mut files)? } else if e.kind == .File { files.push(move p) }
+    }
+}
+
+/// Bulk rewrites and syncs reset mtimes, so a note is dated by the earliest thing that vouches for
+/// it: a date in its file name, its `created` field, or its mtime.
+pub fn note_time(path: str, created: Option<i64>, mtime: i64) -> i64 {
+    let t = std.num.min(mtime, created ?? mtime)
+    std.num.min(t, date_in(leaf(path)) ?? t)
+}
+
+pub fn read_vault(root: str) -> Vault needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = []
+    walk(root, "", mut files)?
+    let notes: Vec<Note> = []
+    let attachments: Map<str, bool> = Map.new()
+    let data = std.bytes.Bytes.new()
+    for f in files {
+        if !std.text.lower(f).ends_with(".md") {
+            attachments.insert(std.text.lower(leaf(f)), true)
+            continue
+        }
+        let full = std.path.join(root, f)
+        data.clear()
+        std.sys.Fs.read_into(full, mut data)?
+        let refs = scan(data.view_of())
+        let mtime = std.sys.Fs.stat(full)?.modified.ns / 1_000_000_000
+        let time = note_time(f, refs.created, mtime)
+        notes.push(Note { path: f.clone(), time, refs })
+    }
+    Vault { notes, attachments }
+}
+
+/// Lowercased base name to the notes that carry it.
+priv fn name_index(notes: Vec<Note>) -> Map<str, Vec<u64>> {
+    let m: Map<str, Vec<u64>> = Map.new()
+    for i in 0..notes.len() {
+        let key = std.text.lower(leaf(stem(notes[i].path)))
+        let at = m.ensure(move key, [])
+        let lists = m.values_view_mut()
+        lists[at].push(i)
+    }
+    m
+}
+
+/// The note a link means: an exact path wins, then the shortest path that ends in the link.
+priv fn resolve(link: str, notes: Vec<Note>, names: Map<str, Vec<u64>>) -> Option<u64> {
+    let want = std.text.lower(stem(link))
+    while want.starts_with("../") || want.starts_with("./") || want.starts_with("/") {
+        let cut = (want.find("/") ?? 0) + 1
+        want = want[cut..].clone()
+    }
+    let .Some(found) = names.get_view(leaf(want)) else { return .None }
+    let best: Option<u64> = .None
+    let best_len: u64 = std.u64.MAX
+    for i in found.view_of() {
+        let p = std.text.lower(stem(notes[i].path))
+        if p == want { return .Some(i) }
+        if p.ends_with("/$want") && p.len() < best_len {
+            best = .Some(i)
+            best_len = p.len()
+        }
+    }
+    best
+}
+
+priv fn group_of(s: Settings, n: Note) -> i64 {
+    for i in 0..s.groups.len() {
+        if note_passes(s.groups[i].terms, n.path, n.refs.tags) { return i.to_i64() }
+    }
+    -1
+}
+
+/// An edge whose far end may be a note that hasn't been born yet.
+@derive(Copy)
+priv struct Pending {
+    from: u64
+    to_note: Option<u64>
+    to_node: u64
+    birth: u64
+}
+
+pub fn build(v: Vault, s: Settings) -> Graph {
+    let names = name_index(v.notes)
+    let order: Vec<u64> = []
+    for i in 0..v.notes.len() {
+        let n: view Note = v.notes[i]
+        if s.ignored.any({ p => n.path.starts_with(p) }) { continue }
+        if note_passes(s.search, n.path, n.refs.tags) { order.push(i) }
+    }
+    order.sort_by { a, b =>
+        let c = v.notes[a].time.cmp(v.notes[b].time)
+        if c is .Equal { v.notes[a].path.cmp(v.notes[b].path) } else { c }
+    }
+
+    let nodes: Vec<Node> = []
+    let node_of_note: Vec<u64> = Vec.filled(v.notes.len(), std.u64.MAX)
+    let extra: Map<str, u64> = Map.new()
+    let pending: Vec<Pending> = []
+    let unit: u64 = 0
+    for i in order {
+        let n: view Note = v.notes[i]
+        let me = nodes.len()
+        node_of_note[i] = me
+        nodes.push(Node { label: leaf(stem(n.path)), kind: .Note, group: group_of(s, n), birth: unit, time: n.time })
+        unit += 1
+        for link in n.refs.links {
+            if resolve(link, v.notes, names) is .Some(j) {
+                if j != i {
+                    pending.push(Pending { from: me, to_note: .Some(j), to_node: 0, birth: unit })
+                    unit += 1
+                }
+                continue
+            }
+            if !s.show_unresolved || v.attachments.contains(std.text.lower(leaf(link))) { continue }
+            let key: str = "?$link"
+            let to = extra.lookup(key) ?? nodes.len()
+            if to == nodes.len() {
+                extra.insert(move key, to)
+                nodes.push(Node { label: link.clone(), kind: .Missing, group: -1, birth: unit, time: n.time })
+            }
+            pending.push(Pending { from: me, to_note: .None, to_node: to, birth: unit })
+            unit += 1
+        }
+        if !s.show_tags { continue }
+        for tag in n.refs.tags {
+            if !tag_passes(s.search, tag) { continue }
+            let low = std.text.lower(tag)
+            let key: str = "#$low"
+            let to = extra.lookup(key) ?? nodes.len()
+            if to == nodes.len() {
+                extra.insert(move key, to)
+                nodes.push(Node { label: "#$tag", kind: .Tag, group: -1, birth: unit, time: n.time })
+            }
+            pending.push(Pending { from: me, to_note: .None, to_node: to, birth: unit })
+            unit += 1
+        }
+    }
+
+    let edges: Vec<Edge> = []
+    let seen: Map<(u64, u64), bool> = Map.new()
+    for p in pending {
+        let to = if p.to_note is .Some(j) { node_of_note[j] } else { p.to_node }
+        if to == std.u64.MAX { continue }
+        let key = (std.num.min(p.from, to), std.num.max(p.from, to))
+        if seen.contains(key) { continue }
+        seen.insert(key, true)
+        edges.push(Edge { a: p.from, b: to, birth: std.num.max(p.birth, nodes[to].birth) })
+    }
+    edges.sort_by { a, b => a.birth.cmp(b.birth) }
+    let g = Graph { nodes, edges, total: std.num.max(unit, 1) }
+    if s.show_orphans { g } else { without_orphans(move g) }
+}
+
+priv fn without_orphans(move g: Graph) -> Graph {
+    let linked: Vec<bool> = Vec.filled(g.nodes.len(), false)
+    for e in g.edges {
+        linked[e.a] = true
+        linked[e.b] = true
+    }
+    let new_id: Vec<u64> = []
+    let nodes: Vec<Node> = []
+    for i in 0..g.nodes.len() {
+        new_id.push(nodes.len())
+        if linked[i] { nodes.push(g.nodes[i].clone()) }
+    }
+    let edges: Vec<Edge> = []
+    for e in g.edges { edges.push(Edge { a: new_id[e.a], b: new_id[e.b], birth: e.birth }) }
+    Graph { nodes, edges, total: g.total }
+}

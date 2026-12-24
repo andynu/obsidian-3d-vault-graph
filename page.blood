@@ -1,0 +1,345 @@
+namespace vaultgraph
+
+/// The player. Quotes inside are single wherever a `#` follows, because `"#` ends a raw string.
+const PAGE: str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vault graph evolution</title>
+<style>
+  :root { --bg: rgb(17 19 24); --ink: rgb(226 228 233); --dim: rgb(150 156 168); --line: rgb(48 53 64); --accent: rgb(167 139 250); }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--ink);
+    font: 14px/1.45 system-ui, sans-serif; font-variant-numeric: tabular-nums; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .labels { pointer-events: none; }
+  .gl { cursor: grab; touch-action: none; }
+  .gl:active { cursor: grabbing; }
+  .now { position: absolute; left: 24px; top: 20px; pointer-events: none; }
+  .now h1 { margin: 0; font-size: 34px; font-weight: 600; letter-spacing: -0.02em; line-height: 1.1; }
+  .now p { margin: 6px 0 0; color: var(--dim); }
+  .key { position: absolute; right: 24px; top: 24px; margin: 0; padding: 0; list-style: none; color: var(--dim); pointer-events: none; }
+  .key li { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+  .key i { width: 9px; height: 9px; border-radius: 50%; }
+  .bar { position: absolute; left: 24px; right: 24px; bottom: 18px; display: flex; align-items: center; gap: 12px; }
+  .bar button, .bar select { height: 36px; min-width: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px;
+    background: rgb(28 31 39); color: var(--ink); font: inherit; cursor: pointer; }
+  .bar button:hover, .bar select:hover { border-color: var(--dim); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .track { position: relative; flex: 1; height: 44px; }
+  .track canvas { inset: 0; }
+  .track input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+  .track:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+  .fps { min-width: 56px; color: var(--dim); text-align: right; }
+  .oops { position: absolute; inset: 0; display: grid; place-items: center; }
+</style>
+</head>
+<body>
+<canvas class="gl"></canvas>
+<canvas class="labels"></canvas>
+<div class="now"><h1 id="date"></h1><p id="stats"></p></div>
+<ul class="key" id="key"></ul>
+<div class="bar">
+  <button id="play" type="button">Pause</button>
+  <select id="speed" aria-label="Speed">
+    <option value="0.25">0.25x</option><option value="0.5">0.5x</option><option value="1" selected>1x</option>
+    <option value="2">2x</option><option value="4">4x</option><option value="8">8x</option>
+  </select>
+  <div class="track"><canvas id="ticks"></canvas><input id="seek" type="range" min="0" max="1" step="any" value="0" aria-label="Timeline"></div>
+  <button id="fit" type="button">Fit</button>
+  <span class="fps" id="fps"></span>
+</div>
+<script id="meta" type="application/json">@@DATA@@</script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const M = JSON.parse($('meta').textContent);
+const P = (() => {
+  const s = atob($('pos').textContent), u = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i);
+  return new Int16Array(u.buffer);
+})();
+$('pos').remove();
+
+const N = M.nodes.length, E = M.edges.length, F = M.counts.length;
+const start = new Uint32Array(F + 1);
+for (let f = 0; f < F; f++) start[f + 1] = start[f] + M.counts[f] * 2;
+const birth = Float64Array.from(M.nodes, n => n.birth);
+const near = M.nodes.map(() => []);
+M.edges.forEach((e, i) => { near[e.a].push(i); near[e.b].push(i); });
+
+const TAG = 0xA78BFA, GONE = 0x6B7280, PLAIN = 0xC9CDD6;
+const hexOf = n => n.kind === 1 ? TAG : n.kind === 2 ? GONE : n.group >= 0 ? M.groups[n.group].color : PLAIN;
+const css = h => `rgb(${h >> 16 & 255} ${h >> 8 & 255} ${h & 255})`;
+const color = new Float32Array(N * 3);
+M.nodes.forEach((n, i) => { const h = hexOf(n); color[i * 3] = (h >> 16 & 255) / 255; color[i * 3 + 1] = (h >> 8 & 255) / 255; color[i * 3 + 2] = (h & 255) / 255; });
+for (const [name, h] of [...M.groups.map(g => [g.label.replace(/^path:/, '') || 'other notes', g.color]), ['tags', TAG], ['not written yet', GONE]]) {
+  const li = document.createElement('li'), dot = document.createElement('i');
+  dot.style.background = css(h);
+  li.append(name, dot);
+  $('key').append(li);
+}
+
+// Frame radius that holds 98% of the nodes, smoothed so the camera never twitches.
+const reach = new Float32Array(F);
+for (let f = 0; f < F; f++) {
+  const n = M.counts[f], d = new Float32Array(n);
+  for (let i = 0; i < n; i++) d[i] = Math.hypot(P[start[f] + i * 2], P[start[f] + i * 2 + 1]) / M.scale;
+  d.sort();
+  reach[f] = Math.max(120, d[Math.floor((n - 1) * 0.98)] || 0);
+}
+for (let pass = 0; pass < 2; pass++) for (let f = 1; f < F; f++) reach[f] = reach[f - 1] * 0.93 + reach[f] * 0.07;
+
+const glc = document.querySelector('.gl'), lab = document.querySelector('.labels'), ctx = lab.getContext('2d');
+const gl = glc.getContext('webgl2', { antialias: true, alpha: false });
+if (!gl) {
+  const p = document.createElement('p');
+  p.className = 'oops'; p.textContent = 'This page needs WebGL 2, which this browser has turned off.';
+  document.body.append(p);
+  throw new Error('no WebGL 2');
+}
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, '#version 300 es\nprecision highp float;\n' + src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  return p;
+}
+const dots = program(
+  'layout(location=0) in vec2 p; layout(location=1) in vec3 c; layout(location=2) in vec3 s; uniform vec4 cam; out vec3 col; out vec2 fx; out float px;' +
+  'void main() { gl_Position = vec4((p - cam.xy) * cam.zw, 0, 1); px = s.x * (1.0 + 2.2 * s.y); gl_PointSize = px; col = c; fx = s.yz; }',
+  'in vec3 col; in vec2 fx; in float px; out vec4 o; void main() { float r = length(gl_PointCoord - 0.5) * 2.0; float core = 1.0 / (1.0 + 2.2 * fx.x);' +
+  'float aa = 2.0 / px; float disc = 1.0 - smoothstep(core - aa, core, r); float glow = fx.x * 0.55 * pow(max(0.0, 1.0 - r), 2.0);' +
+  'vec3 c = mix(col, vec3(1), fx.x * 0.6 * disc); float a = max(disc, glow) * fx.y; o = vec4(c * a, a); }');
+const wires = program(
+  'layout(location=0) in vec2 p; layout(location=1) in vec4 c; uniform vec4 cam; out vec4 col; void main() { gl_Position = vec4((p - cam.xy) * cam.zw, 0, 1); col = c; }',
+  'in vec4 col; out vec4 o; void main() { o = vec4(col.rgb * col.a, col.a); }');
+function stream(prog, layout) {
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  const bufs = layout.map(([size, data], i) => {
+    const b = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(i);
+    gl.vertexAttribPointer(i, size, gl.FLOAT, false, 0, 0);
+    return b;
+  });
+  return { prog, vao, bufs, cam: gl.getUniformLocation(prog, 'cam') };
+}
+const xy = new Float32Array(N * 2), look = new Float32Array(N * 3), deg = new Float32Array(N), rad = new Float32Array(N);
+const lineXY = new Float32Array(E * 4), lineC = new Float32Array(E * 8);
+const dotS = stream(dots, [[2, xy], [3, color], [3, look]]);
+const lineS = stream(wires, [[2, lineXY], [4, lineC]]);
+gl.enable(gl.BLEND);
+gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+function put(b, data, len) { gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferSubData(gl.ARRAY_BUFFER, 0, data, 0, len); }
+
+const SECONDS = 30;
+const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const want = /t=([\d.]+)/.exec(location.hash);
+let t = want ? Math.min(1, +want[1]) : still ? 1 : 0;
+let playing = !want && !still, speed = 1;
+let cam = { x: 0, y: 0, k: 1 }, auto = true, hover = -1, mouse = null, W = 0, H = 0, D = 1;
+
+const unitsAt = f => Math.min(M.total, M.total * (f + 1) / M.grow);
+const day = new Intl.DateTimeFormat('en', { year: 'numeric', month: 'long', day: 'numeric' });
+
+function resize() {
+  D = Math.min(devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  for (const c of [glc, lab]) { c.width = W * D; c.height = H * D; }
+  drawTicks();
+}
+
+function drawTicks() {
+  const c = $('ticks'), w = c.clientWidth, h = c.clientHeight, x = c.getContext('2d');
+  c.width = w * D; c.height = h * D;
+  x.scale(D, D);
+  x.fillStyle = 'rgb(48 53 64)'; x.fillRect(0, 28, w, 4);
+  x.fillStyle = 'rgb(167 139 250)'; x.fillRect(0, 28, w * t, 4);
+  x.beginPath(); x.arc(Math.min(w - 6, Math.max(6, w * t)), 30, 6, 0, 7); x.fill();
+  x.font = '12px system-ui, sans-serif';
+  let year = 0, month = -1, free = -99;
+  for (const n of M.nodes) {
+    if (n.kind) continue;
+    const d = new Date(n.time * 1000), y = d.getFullYear(), m = d.getMonth();
+    if (y === year && m === month) continue;
+    const at = n.birth / M.total * (M.grow / F) * w;
+    x.fillStyle = y === year ? 'rgb(72 78 92)' : 'rgb(150 156 168)';
+    x.fillRect(at, y === year ? 22 : 16, 1, y === year ? 6 : 12);
+    if (y !== year && at > free) { x.fillText(y, at + 4, 18); free = at + 40; }
+    year = y; month = m;
+  }
+}
+
+function frame(f) {
+  const f0 = Math.floor(f), f1 = Math.min(F - 1, f0 + 1), mix = f - f0;
+  const u = unitsAt(f), rate = M.total / SECONDS * speed;
+  const n0 = M.counts[f0], a = start[f0], b = start[f1], q = 1 / M.scale;
+  let n = 0;
+  for (const lim = M.counts[f1]; n < lim && birth[n] <= u; n++) {
+    const x1 = P[b + n * 2] * q, y1 = P[b + n * 2 + 1] * q;
+    if (n < n0) {
+      const x0 = P[a + n * 2] * q, y0 = P[a + n * 2 + 1] * q;
+      xy[n * 2] = x0 + (x1 - x0) * mix; xy[n * 2 + 1] = y0 + (y1 - y0) * mix;
+    } else { xy[n * 2] = x1; xy[n * 2 + 1] = y1; }
+    deg[n] = 0;
+  }
+  if (auto) {
+    const r = reach[f0] + (reach[f1] - reach[f0]) * mix;
+    cam.x = 0; cam.y = 0; cam.k = Math.min(W, H - 90) / 2 / (r * 1.06);
+  }
+  let e = 0;
+  for (; e < E && M.edges[e].birth <= u; e++) { deg[M.edges[e].a]++; deg[M.edges[e].b]++; }
+  const zoom = Math.pow(cam.k, 0.6);
+  for (let i = 0; i < n; i++) rad[i] = Math.max(1.6, Math.min(30, 3.2 * Math.sqrt(deg[i] + 1)) * zoom);
+  if (mouse) {
+    hover = -1;
+    let best = 1e9;
+    const mx = (mouse.x - W / 2) / cam.k + cam.x, my = (mouse.y - H / 2) / cam.k + cam.y;
+    for (let i = 0; i < n; i++) {
+      const d = Math.hypot(xy[i * 2] - mx, xy[i * 2 + 1] - my) * cam.k - rad[i];
+      if (d < 6 && d < best) { best = d; hover = i; }
+    }
+  }
+  if (hover >= n) hover = -1;
+  const lit = new Set();
+  if (hover >= 0) { lit.add(hover); for (const j of near[hover]) if (j < e) { lit.add(M.edges[j].a); lit.add(M.edges[j].b); } }
+  const settled = f >= M.grow;
+  for (let i = 0; i < n; i++) {
+    const age = settled ? 9 : (u - birth[i]) / rate;
+    look[i * 3] = Math.max(2, rad[i] * 2 * D * Math.min(1, 0.3 + age * 3));
+    look[i * 3 + 1] = Math.max(0, 1 - age / 0.9);
+    look[i * 3 + 2] = hover < 0 || lit.has(i) ? 1 : 0.14;
+  }
+  const base = Math.min(0.34, 0.12 + 0.16 * cam.k);
+  for (let j = 0; j < e; j++) {
+    const g = M.edges[j], o = j * 4, c = j * 8, on = hover >= 0 && (g.a === hover || g.b === hover);
+    const fresh = settled ? 0 : Math.max(0, 1 - (u - g.birth) / rate / 0.9);
+    const al = on ? 0.85 : hover >= 0 ? 0.04 : base + fresh * 0.5;
+    lineXY[o] = xy[g.a * 2]; lineXY[o + 1] = xy[g.a * 2 + 1]; lineXY[o + 2] = xy[g.b * 2]; lineXY[o + 3] = xy[g.b * 2 + 1];
+    for (let v = 0; v < 8; v += 4) { lineC[c + v] = on ? 0.66 : 0.58; lineC[c + v + 1] = on ? 0.55 : 0.62; lineC[c + v + 2] = on ? 0.98 : 0.72; lineC[c + v + 3] = al; }
+  }
+
+  gl.viewport(0, 0, glc.width, glc.height);
+  gl.clearColor(17 / 255, 19 / 255, 24 / 255, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  const sx = 2 * cam.k / W, sy = -2 * cam.k / H;
+  gl.useProgram(wires); gl.bindVertexArray(lineS.vao);
+  put(lineS.bufs[0], lineXY, e * 4); put(lineS.bufs[1], lineC, e * 8);
+  gl.uniform4f(lineS.cam, cam.x, cam.y, sx, sy);
+  gl.drawArrays(gl.LINES, 0, e * 2);
+  gl.useProgram(dots); gl.bindVertexArray(dotS.vao);
+  put(dotS.bufs[0], xy, n * 2); put(dotS.bufs[2], look, n * 3);
+  gl.uniform4f(dotS.cam, cam.x, cam.y, sx, sy);
+  gl.drawArrays(gl.POINTS, 0, n);
+
+  labels(n, lit);
+  hud(n, e, u);
+}
+
+function labels(n, lit) {
+  ctx.setTransform(D, 0, 0, D, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.lineWidth = 3; ctx.strokeStyle = 'rgb(17 19 24 / 0.85)';
+  let pick;
+  if (hover >= 0) pick = [hover, ...[...lit].filter(i => i !== hover).sort((a, b) => deg[b] - deg[a]).slice(0, 40)];
+  else pick = Array.from({ length: n }, (_, i) => i).filter(i => rad[i] > 5.5).sort((a, b) => deg[b] - deg[a]).slice(0, 60);
+  const used = [];
+  for (const i of pick) {
+    const x = (xy[i * 2] - cam.x) * cam.k + W / 2, y = (xy[i * 2 + 1] - cam.y) * cam.k + H / 2 + rad[i] + 14;
+    if (x < -80 || x > W + 80 || y < 0 || y > H - 60) continue;
+    const size = i === hover ? 15 : 12, name = M.nodes[i].label;
+    ctx.font = `${i === hover ? 600 : 400} ${size}px system-ui, sans-serif`;
+    const w = ctx.measureText(name).width / 2 + 4;
+    if (i !== hover && used.some(r => Math.abs(r[0] - x) < r[2] + w && Math.abs(r[1] - y) < 15)) continue;
+    used.push([x, y, w]);
+    ctx.strokeText(name, x, y);
+    ctx.fillStyle = i === hover ? 'rgb(255 255 255)' : 'rgb(205 209 218)';
+    ctx.fillText(name, x, y);
+  }
+}
+
+const noteAt = M.nodes.map((n, i) => n.kind === 0 ? i : -1).filter(i => i >= 0);
+let shown = '';
+function hud(n, e, u) {
+  let lo = 0, hi = noteAt.length;
+  while (lo < hi) { const m = lo + hi >> 1; if (birth[noteAt[m]] <= u) lo = m + 1; else hi = m; }
+  const date = lo ? day.format(new Date(M.nodes[noteAt[lo - 1]].time * 1000)) : '';
+  const text = `${lo.toLocaleString()} notes, ${e.toLocaleString()} links, ${(n - lo).toLocaleString()} tags and unwritten notes`;
+  if (date + text === shown) return;
+  shown = date + text;
+  $('date').textContent = date; $('stats').textContent = text;
+}
+
+function setPlaying(p) { playing = p; $('play').textContent = p ? 'Pause' : 'Play'; }
+function toggle() { if (!playing && t >= 1) t = 0; setPlaying(!playing); }
+$('play').onclick = toggle;
+$('speed').onchange = e => { speed = +e.target.value; };
+$('fit').onclick = () => { auto = true; };
+$('seek').oninput = e => { t = +e.target.value; setPlaying(false); drawTicks(); };
+addEventListener('keydown', e => {
+  if (/^(BUTTON|SELECT)$/.test(e.target.tagName) && e.key === ' ') return;
+  if (e.key === ' ') { e.preventDefault(); toggle(); }
+  if (e.key === 'f') auto = true;
+  if (e.target.id !== 'seek' && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) { t = Math.max(0, Math.min(1, t + (e.key === 'ArrowRight' ? 0.01 : -0.01))); drawTicks(); }
+});
+let drag = null;
+glc.onpointerdown = e => { drag = { x: e.clientX, y: e.clientY }; glc.setPointerCapture(e.pointerId); };
+glc.onpointerup = () => { drag = null; };
+glc.onpointermove = e => {
+  mouse = { x: e.clientX, y: e.clientY };
+  if (!drag) return;
+  auto = false;
+  cam.x -= (e.clientX - drag.x) / cam.k; cam.y -= (e.clientY - drag.y) / cam.k;
+  drag = mouse;
+};
+glc.onpointerleave = () => { mouse = null; hover = -1; };
+glc.addEventListener('wheel', e => {
+  e.preventDefault();
+  auto = false;
+  const k = Math.max(0.02, Math.min(12, cam.k * Math.exp(-e.deltaY * 0.0015)));
+  const px = e.clientX - W / 2, py = e.clientY - H / 2;
+  cam.x += px / cam.k - px / k; cam.y += py / cam.k - py / k; cam.k = k;
+}, { passive: false });
+addEventListener('resize', resize);
+// Sleep or a driver reset can take the GPU context away; every buffer goes with it, so start over in place.
+glc.addEventListener('webglcontextlost', e => e.preventDefault());
+glc.addEventListener('webglcontextrestored', () => { location.hash = 't=' + t; location.reload(); });
+
+let last = performance.now(), ticks = 0, since = last, cost = 0;
+function loop(now) {
+  const dt = Math.min(0.1, (now - last) / 1000);
+  last = now;
+  if (playing) {
+    t = Math.min(1, t + dt * speed / (SECONDS * F / M.grow));
+    if (t >= 1) setPlaying(false);
+    $('seek').value = t;
+    drawTicks();
+  }
+  const c0 = performance.now();
+  frame(t * (F - 1));
+  cost += performance.now() - c0;
+  if (++ticks && now - since > 500) {
+    $('fps').textContent = Math.round(ticks * 1000 / (now - since)) + ' fps';
+    $('fps').title = (cost / ticks).toFixed(1) + ' ms of script per frame';
+    ticks = 0; since = now; cost = 0;
+  }
+  requestAnimationFrame(loop);
+}
+setPlaying(playing);
+$('seek').value = t;
+resize();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
+"#

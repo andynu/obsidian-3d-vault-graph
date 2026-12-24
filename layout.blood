@@ -1,0 +1,257 @@
+namespace vaultgraph
+
+/// Tuning in the vocabulary of d3-force, which Obsidian's own sliders also follow.
+@derive(Copy)
+pub struct Forces {
+    pub repel: f32 = 260.0
+    pub link: f32 = 48.0
+    pub gravity: f32 = 0.055
+    pub damping: f32 = 0.62
+    pub alpha: f32 = 0.35
+    /// Barnes-Hut opening angle, squared.
+    pub theta2: f32 = 0.81
+}
+
+/// A Barnes-Hut quadtree in flat arrays. A child is always stored after its parent, so one
+/// backwards pass sums the masses. Cell 0 is the root, so a child index of 0 means "none".
+pub struct Tree {
+    child: Vec<u32>
+    body: Vec<u32>
+    mass: Vec<f32>
+    cx: Vec<f32>
+    cy: Vec<f32>
+    size: f32
+}
+
+const MAX_DEPTH: u64 = 28
+const NO_BODY: u32 = 4294967295
+
+pub fn Tree.new() -> Tree { Tree { child: [], body: [], mass: [], cx: [], cy: [], size: 0.0 } }
+
+priv fn Tree.cell(mut t: Tree) -> u32 {
+    let id = t.body.len().to_u32()
+    for _ in 0..4u64 { t.child.push(0) }
+    t.body.push(NO_BODY)
+    t.mass.push(0.0)
+    t.cx.push(0.0)
+    t.cy.push(0.0)
+    id
+}
+
+/// `pos` holds x and y interleaved.
+pub fn Tree.build(mut t: Tree, pos: [f32]) {
+    t.child.clear()
+    t.body.clear()
+    t.mass.clear()
+    t.cx.clear()
+    t.cy.clear()
+    let n = pos.len() / 2
+    let reach: f32 = 1.0
+    for i in 0..pos.len() { reach = std.f32.max(reach, pos[i].abs()) }
+    t.size = reach * 2.0
+    let _root = t.cell()
+    for i in 0..n { t.insert(pos, i) }
+    let c = t.body.len()
+    while c > 0 {
+        c -= 1
+        if t.mass[c] == 0.0 {
+            let m: f32 = 0.0
+            let x: f32 = 0.0
+            let y: f32 = 0.0
+            for q in 0..4u64 {
+                let k = t.child[c * 4 + q].to_u64()
+                if k != 0 {
+                    m += t.mass[k]
+                    x += t.cx[k] * t.mass[k]
+                    y += t.cy[k] * t.mass[k]
+                }
+            }
+            t.mass[c] = m
+            if m > 0.0 {
+                t.cx[c] = x / m
+                t.cy[c] = y / m
+            }
+        }
+    }
+}
+
+/// Leaves carry their mass at once; inner cells keep zero until the summing pass.
+priv fn Tree.insert(mut t: Tree, pos: [f32], i: u64) {
+    let x = pos[i * 2]
+    let y = pos[i * 2 + 1]
+    let at: u64 = 0
+    let half = t.size * 0.5
+    let mx: f32 = 0.0
+    let my: f32 = 0.0
+    let depth: u64 = 0
+    while true {
+        let held = t.body[at]
+        if held != NO_BODY {
+            if depth >= MAX_DEPTH {
+                t.mass[at] += 1.0
+                return
+            }
+            // Split: push the body that was here one level down, then carry on with `i`.
+            let h = held.to_u64()
+            let q = quadrant(pos[h * 2], pos[h * 2 + 1], mx, my)
+            let k = t.cell()
+            t.child[at * 4 + q] = k
+            t.set_leaf(k.to_u64(), held, pos)
+            t.body[at] = NO_BODY
+            t.mass[at] = 0.0
+        }
+        let q = quadrant(x, y, mx, my)
+        let next = t.child[at * 4 + q]
+        if next == 0 {
+            let k = t.cell()
+            t.child[at * 4 + q] = k
+            t.set_leaf(k.to_u64(), i.to_u32(), pos)
+            return
+        }
+        half *= 0.5
+        mx += if q % 2 == 1 { half } else { - half }
+        my += if q >= 2 { half } else { - half }
+        at = next.to_u64()
+        depth += 1
+    }
+}
+
+priv fn Tree.set_leaf(mut t: Tree, k: u64, i: u32, pos: [f32]) {
+    let j = i.to_u64()
+    t.body[k] = i
+    t.mass[k] = 1.0
+    t.cx[k] = pos[j * 2]
+    t.cy[k] = pos[j * 2 + 1]
+}
+
+@inline
+priv fn quadrant(x: f32, y: f32, mx: f32, my: f32) -> u64 {
+    (if x >= mx { 1 } else { 0 }) + (if y >= my { 2 } else { 0 })
+}
+
+/// The repulsion every other body exerts on the point `i`, in units of `1 / distance`.
+pub fn Tree.push_on(t: Tree, i: u64, x: f32, y: f32, theta2: f32) -> (f32, f32) {
+    let stack: [u32; 128] = [0; 128]
+    let size: [f32; 128] = [0.0; 128]
+    let top: u64 = 1
+    size[0] = t.size
+    let fx: f32 = 0.0
+    let fy: f32 = 0.0
+    while top > 0 {
+        top -= 1
+        let c = stack[top].to_u64()
+        let w = size[top]
+        let m = t.mass[c]
+        if m == 0.0 { continue }
+        let dx = x - t.cx[c]
+        let dy = y - t.cy[c]
+        let d2 = dx * dx + dy * dy
+        let leaf = t.body[c] != NO_BODY
+        if leaf || w * w < theta2 * d2 {
+            if leaf && t.body[c].to_u64() == i { continue }
+            // The floor keeps bodies born on top of each other from being flung away.
+            let k = m / std.f32.max(d2, 30.0)
+            fx += dx * k
+            fy += dy * k
+            continue
+        }
+        for q in 0..4u64 {
+            let k = t.child[c * 4 + q]
+            if k != 0 {
+                stack[top] = k
+                size[top] = w * 0.5
+                top += 1
+            }
+        }
+    }
+    (fx, fy)
+}
+
+pub struct Sim {
+    pub pos: Vec<f32>
+    vel: Vec<f32>
+    force: Vec<f32>
+    degree: Vec<f32>
+    tree: Tree
+    seed: u32
+}
+
+pub fn Sim.new() -> Sim { Sim { pos: [], vel: [], force: [], degree: [], tree: Tree.new(), seed: 2463534242 } }
+
+/// Xorshift in [-1, 1): seeded, so the same vault always bakes to the same bytes.
+priv fn Sim.jitter(mut s: Sim) -> f32 {
+    let x = s.seed
+    x ^= x << 13
+    x ^= x >> 17
+    x ^= x << 5
+    s.seed = x
+    (x >> 8).to_f32() / 8388608.0 - 1.0
+}
+
+/// Births a body beside `near`, or on the rim when it knows nobody.
+pub fn Sim.add(mut s: Sim, near: Option<u64>) {
+    let jx = s.jitter()
+    let jy = s.jitter()
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    if near is .Some(p) {
+        x = s.pos[p * 2] + jx * 20.0
+        y = s.pos[p * 2 + 1] + jy * 20.0
+    } else {
+        let r = std.f32.sqrt((s.pos.len() / 2).to_f32() + 1.0) * 22.0
+        let l = std.f32.max(std.f32.sqrt(jx * jx + jy * jy), 0.01)
+        x = jx / l * r
+        y = jy / l * r
+    }
+    s.pos.push(x)
+    s.pos.push(y)
+    for _ in 0..2u64 {
+        s.vel.push(0.0)
+        s.force.push(0.0)
+    }
+    s.degree.push(0.0)
+}
+
+pub fn Sim.connect(mut s: Sim, e: Edge) {
+    s.degree[e.a] += 1.0
+    s.degree[e.b] += 1.0
+}
+
+const CHUNK: u64 = 128
+
+pub fn Sim.step(mut s: Sim, edges: [Edge], f: Forces, alpha: f32) needs { std.tasks.Tasks } {
+    s.tree.build(s.pos)
+    repulse(s.tree, s.pos, mut s.force.view_of_mut(), f.theta2)
+    let k = f.repel * alpha
+    let g = f.gravity * alpha
+    for i in 0..s.pos.len() { s.vel[i] += s.force[i] * k - s.pos[i] * g }
+    for e in edges {
+        let (a, b) = (e.a * 2, e.b * 2)
+        let dx = s.pos[b] + s.vel[b] - s.pos[a] - s.vel[a]
+        let dy = s.pos[b + 1] + s.vel[b + 1] - s.pos[a + 1] - s.vel[a + 1]
+        let d = std.f32.max(std.f32.sqrt(dx * dx + dy * dy), 0.01)
+        let (da, db) = (s.degree[e.a], s.degree[e.b])
+        // d3's rule: hubs get weak springs and move less than their leaves.
+        let pull = (d - f.link) / d * alpha / std.f32.min(da, db)
+        let share = da / (da + db)
+        s.vel[b] -= dx * pull * share
+        s.vel[b + 1] -= dy * pull * share
+        s.vel[a] += dx * pull * (1.0 - share)
+        s.vel[a + 1] += dy * pull * (1.0 - share)
+    }
+    for i in 0..s.pos.len() {
+        s.vel[i] *= f.damping
+        s.pos[i] += s.vel[i]
+    }
+}
+
+priv fn repulse(t: Tree, pos: [f32], mut out: [f32], theta2: f32) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut out, CHUNK * 2, { c, mut part =>
+        for j in 0..part.len() / 2 {
+            let i = c * CHUNK + j
+            let (fx, fy) = t.push_on(i, pos[i * 2], pos[i * 2 + 1], theta2)
+            part[j * 2] = fx
+            part[j * 2 + 1] = fy
+        }
+    })
+}

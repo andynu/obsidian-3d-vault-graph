@@ -1,0 +1,66 @@
+namespace vaultgraph
+
+const USAGE: str = """
+    usage:
+      vaultgraph bake VAULT [OUT.vgraph]     read an Obsidian vault and compute the animation
+      vaultgraph view FILE.vgraph [OUT.html] write the player page; needs no vault
+
+    """
+
+priv fn ms_since(t: u64) -> u64 { (std.perf.now_ns() - t) / 1_000_000 }
+
+priv fn read_or(path: str, fallback: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? fallback }
+
+priv fn bake_command(vault: str, out: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+    let t0 = std.perf.now_ns()
+    let config = std.path.join(vault, ".obsidian")
+    let s = parse_settings(read_or(std.path.join(config, "graph.json"), "{}"), read_or(std.path.join(config, "app.json"), "{}"))?
+    for w in s.unsupported { std.sys.Stdio.eprintln("ignoring graph search term: $w") }
+    let g = build(read_vault(vault)?, s)
+    let read_ms = ms_since(t0)
+    let t1 = std.perf.now_ns()
+    let b = bake(g, s, GROW_FRAMES, REST_FRAMES)
+    let bake_ms = ms_since(t1)
+    let bytes = encode(b)
+    let size = bytes.len() / 1024
+    std.sys.Fs.write(out, bytes)?
+    std.sys.Stdio.write_out("${g.nodes.len()} nodes, ${g.edges.len()} links\nread and linked in $read_ms ms, laid out ${b.meta.counts.len()} frames in $bake_ms ms\nwrote $out ($size KiB)\n")?
+}
+
+priv fn view_command(file: str, out: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, bind.TooLarge } {
+    let b = decode(std.sys.Fs.read(file)?)?
+    std.sys.write_text(out, page(b))?
+    std.sys.Stdio.write_out("wrote $out; open it in a browser\n")?
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if args.len() < 2 || args.len() > 3 || (args[0] != "bake" && args[0] != "view") {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        if args[0] == "bake" { bake_command(args[1], args.get(2) ?? "graph.vgraph")? } else { view_command(args[1], args.get(2) ?? "graph.html")? }
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("vaultgraph: $path: $kind")
+            1
+        }
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("vaultgraph: the vault's .obsidian/graph.json or app.json is not valid JSON")
+            1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("vaultgraph: ${args[1]} is not a graph file this version wrote")
+            1
+        }
+        bind.TooLarge { .. } => {
+            std.sys.Stdio.eprintln("vaultgraph: ${args[1]} is too large")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    provide { std.tasks.PoolTasks } { run(std.os.args()) }
+}
