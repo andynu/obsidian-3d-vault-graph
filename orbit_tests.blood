@@ -1,0 +1,122 @@
+namespace vaultgraph
+
+priv fn deep_player() -> Player needs { std.tasks.Tasks } { Player.new(Clip.deepened(small_baked())) }
+
+priv fn close(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.01 }
+
+priv fn at3(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x, y, z } }
+
+test "the target sits in the middle at the camera's distance, and turning keeps sizes" {
+    let o = Orbit { yaw: 1.1, pitch: -0.4, dist: 500.0, target: at3(10.0, 20.0, 30.0) }
+    let mid = o.eye(o.target)
+    assert close(mid.x, 0.0) && close(mid.y, 0.0) && close(mid.z, 500.0)
+    let e = o.eye(at3(13.0, 24.0, 42.0))
+    assert close(std.f32.hypot(std.f32.hypot(e.x, e.y), e.z - 500.0), 13.0)
+}
+
+test "dragging turns the near side with the pointer" {
+    let o = Orbit { yaw: 0.0, pitch: 0.0, dist: 500.0 }
+    let front = at3(0.0, 0.0, -100.0)
+    assert o.eye(front).z == 400.0
+    assert o.turned(20.0, 0.0).eye(front).x > 1.0
+    assert o.turned(0.0, 20.0).eye(front).y > 1.0
+    assert o.turned(0.0, 99999.0).pitch == MAX_PITCH
+}
+
+test "panning moves the picture by the distance dragged from any angle" {
+    let o = Orbit { yaw: 0.7, pitch: 0.5, dist: 500.0 }
+    let p = at3(4.0, 5.0, 6.0)
+    let a = o.eye(p)
+    let b = o.panned(30.0, -12.0).eye(p)
+    assert close(b.x - a.x, 30.0) && close(b.y - a.y, -12.0) && close(b.z, a.z)
+}
+
+test "a link through the lens is cut where it passes" {
+    let ahead = at3(0.0, 0.0, 10.5)
+    let behind = at3(20.0, 0.0, -9.5)
+    assert clip_near(behind, behind) is .None
+    let .Some((a, b)) = clip_near(ahead, behind) else { assert false; return }
+    assert a == ahead && b.z == NEAR && close(b.x, 10.0)
+    let .Some((c, d)) = clip_near(behind, ahead) else { assert false; return }
+    assert c.z == NEAR && d == ahead
+}
+
+test "a deep clip has the same births as the flat one, and uses the third axis" {
+    provide { std.tasks.PoolTasks } {
+        let flat = Clip.from(small_baked())
+        let deep = Clip.deepened(small_baked())
+        assert flat.meta == deep.meta
+        assert flat.pos.len() == deep.pos.len()
+        let z: f32 = 0.0
+        for i in 0..deep.pos.len() / 3 { z = std.f32.max(z, deep.pos[i * 3 + 2].abs()) }
+        assert z > 1.0
+    }
+}
+
+test "of two nodes in line, the pointer picks the one in front" {
+    provide { std.tasks.PoolTasks } {
+        let p = deep_player()
+        p.t = 1.0
+        p.orbit = Orbit { yaw: 0.0, pitch: 0.0, dist: 500.0 }
+        p.auto = false
+        p.mouse = .Some((400.0, 300.0))
+        let last = p.clip.start[p.clip.frames() - 1]
+        for i in 0..p.clip.pos.len() - last { p.clip.pos[last + i] = 300.0 }
+        for i in 0..6u64 { p.clip.pos[last + i] = 0.0 }
+        p.clip.pos[last + 2] = 50.0
+        p.clip.pos[last + 5] = -50.0
+        assert shot(p, 800.0, 600.0).hover == Option<u64>.Some(1)
+        p.clip.pos[last + 2] = -80.0
+        assert shot(p, 800.0, 600.0).hover == Option<u64>.Some(0)
+        // Behind the lens there is nothing to pick.
+        p.clip.pos[last + 2] = -900.0
+        p.clip.pos[last + 5] = -900.0
+        assert shot(p, 800.0, 600.0).hover is .None
+    }
+}
+
+test "strokes run from the back to the front" {
+    provide { std.tasks.PoolTasks } {
+        let p = deep_player()
+        p.t = 1.0
+        let ms = marks(p, shot(p, 800.0, 600.0), 800.0, 600.0)
+        assert ms.len() > 3
+        for i in 1..ms.len() { assert ms[i - 1].z >= ms[i].z }
+        // No link crosses the face of a node it ends at.
+        for i in 0..ms.len() {
+            if ms[i].disc { continue }
+            for j in 0..i { assert !(ms[j].disc && (ms[j].a == ms[i].a || ms[j].a == ms[i].b)) }
+        }
+    }
+}
+
+test "spinning goes on after playback ends, until a drag" {
+    provide { std.tasks.PoolTasks } {
+        let p = deep_player()
+        let cmds = ui.Cmds.new<Msg>()
+        on_player(mut p, Msg.Seek(1.0), mut cmds)
+        on_player(mut p, Msg.Tick, mut cmds)
+        assert !p.playing && p.ticking && cmds.len() == 1
+        on_player(mut p, Msg.Grab { x: 100.0, y: 100.0, w: 800.0, h: 600.0, pan: false }, mut cmds)
+        on_player(mut p, Msg.Point { x: 120.0, y: 100.0 }, mut cmds)
+        on_player(mut p, Msg.Drop, mut cmds)
+        assert !p.spin && p.auto
+        on_player(mut p, Msg.Tick, mut cmds)
+        assert !p.ticking && cmds.len() == 1
+        on_player(mut p, Msg.Spin, mut cmds)
+        assert p.ticking && cmds.len() == 2
+    }
+}
+
+test "the wheel moves the 3D camera in, and Fit brings it back" {
+    provide { std.tasks.PoolTasks } {
+        let p = deep_player()
+        p.t = 1.0
+        let before = p.orbit_now().dist
+        let cmds = ui.Cmds.new<Msg>()
+        on_player(mut p, Msg.Zoom { x: 1.0, y: 1.0, w: 800.0, h: 600.0, dy: -200.0 }, mut cmds)
+        assert p.orbit_now().dist < before
+        on_player(mut p, Msg.Fit, mut cmds)
+        assert p.orbit_now().dist == before
+    }
+}

@@ -7,6 +7,9 @@ namespace vaultgraph
 // so the window and the tests share it. `draw` then spends that on stacked canvases: a canvas box
 // holds at most `ui.canvas.CTX_STROKES` strokes, so links and nodes are spread over as many as
 // they need.
+//
+// The flat and the 3D view are one player. `shot` puts every node in eye space; the flat camera is
+// the special case where every node is at depth 1, and `focal` is its zoom.
 
 /// Seconds the growth takes at 1x.
 const SECONDS: f32 = 30.0
@@ -15,6 +18,8 @@ const SPEED_LABELS: [str; 6] = ["0.25x", "0.5x", "1x", "2x", "4x", "8x"]
 /// Height kept clear for the control bar when framing the graph.
 const BAR_H: f32 = 90.0
 const TICK_MS: i64 = 16
+/// Radians per second the 3D view turns by itself.
+const SPIN: f32 = 0.15
 const TAU: f32 = 6.2831855
 
 const TAG: u32 = 0xA78BFAu32
@@ -37,9 +42,11 @@ pub struct KeyEntry {
 /// worked out once.
 pub struct Clip {
     pub meta: Meta
-    /// Every frame's positions in layout units, `(x, y)` per node, frame after frame.
-    pub xy: Vec<f32>
-    /// Where frame `f` starts in `xy`; one extra entry closes the last frame.
+    /// Laid out in three dimensions; otherwise every z is 0.
+    pub deep: bool
+    /// Every frame's positions in layout units, `(x, y, z)` per node, frame after frame.
+    pub pos: Vec<f32>
+    /// Where frame `f` starts in `pos`; one extra entry closes the last frame.
     pub start: Vec<u64>
     /// The radius that holds 98% of each frame's nodes, smoothed so the camera never twitches.
     pub reach: Vec<f32>
@@ -65,25 +72,40 @@ pub fn node_rgb(m: Meta, n: BakedNode) -> u32 {
     PLAIN
 }
 
+/// The flat animation, as the file stores it.
 pub fn Clip.from(move b: Baked) -> Clip {
     let q: f32 = 1.0 / b.meta.scale.to_f32()
-    let xy: Vec<f32> = Vec.with_capacity(b.pos.len() / 2)
+    let pos: Vec<f32> = Vec.with_capacity(b.pos.len() / 4 * 3)
     let i: u64 = 0
-    while i + 1 < b.pos.len() {
-        xy.push(i16_le(b.pos[i], b.pos[i + 1]) * q)
-        i += 2
+    while i + 3 < b.pos.len() {
+        pos.push(i16_le(b.pos[i], b.pos[i + 1]) * q)
+        pos.push(i16_le(b.pos[i + 2], b.pos[i + 3]) * q)
+        pos.push(0.0)
+        i += 4
     }
-    let frames = b.meta.counts.len()
+    Clip.ready(move b.meta, move pos, false)
+}
+
+/// The same growth laid out again in 3D. This runs the whole simulation, so it takes seconds.
+pub fn Clip.deepened(move b: Baked) -> Clip needs { std.tasks.Tasks } {
+    let f = deepen(b.meta)
+    let m = move b.meta
+    m.counts = move f.counts
+    Clip.ready(move m, move f.pos, true)
+}
+
+priv fn Clip.ready(move m: Meta, move pos: Vec<f32>, deep: bool) -> Clip {
+    let frames = m.counts.len()
     let start: Vec<u64> = [0]
-    for f in 0..frames { start.push(start[f] + b.meta.counts[f] * 2) }
+    for f in 0..frames { start.push(start[f] + m.counts[f] * 3) }
 
     let reach: Vec<f32> = []
     for f in 0..frames {
-        let n = b.meta.counts[f]
+        let n = m.counts[f]
         let d: Vec<f32> = Vec.with_capacity(n)
         for k in 0..n {
-            let at = start[f] + k * 2
-            d.push(std.f32.hypot(xy[at], xy[at + 1]))
+            let at = start[f] + k * 3
+            d.push(std.f32.hypot(std.f32.hypot(pos[at], pos[at + 1]), pos[at + 2]))
         }
         d.sort_by { a, b => by_f32(a, b) }
         let r: f32 = if n == 0 { 0.0 } else { d[((n - 1).to_f32() * 0.98).to_u64()] }
@@ -95,19 +117,21 @@ pub fn Clip.from(move b: Baked) -> Clip {
 
     let rgb: Vec<u32> = []
     let notes: Vec<u64> = []
-    for k in 0..b.meta.nodes.len() {
-        rgb.push(node_rgb(b.meta, b.meta.nodes[k]))
-        if b.meta.nodes[k].kind == 0 { notes.push(k) }
+    for k in 0..m.nodes.len() {
+        rgb.push(node_rgb(m, m.nodes[k]))
+        if m.nodes[k].kind == 0 { notes.push(k) }
     }
     let key: Vec<KeyEntry> = []
-    for g in b.meta.groups {
+    for g in m.groups {
         let name = if g.label.starts_with("path:") { g.label[5..g.label.len()].clone() } else { g.label.clone() }
         key.push(KeyEntry { label: if name.is_empty() { "other notes" } else { name }, rgb: g.color.to_u32() })
     }
     key.push(KeyEntry { label: "tags", rgb: TAG })
     key.push(KeyEntry { label: "not written yet", rgb: GONE })
-    Clip { meta: move b.meta, xy, start, reach, rgb, notes, key }
+    Clip { meta: move m, deep, pos, start, reach, rgb, notes, key }
 }
+
+priv fn Clip.point(c: Clip, at: u64) -> Vec3 { Vec3 { x: c.pos[at], y: c.pos[at + 1], z: c.pos[at + 2] } }
 
 pub fn Clip.frames(c: Clip) -> u64 { c.meta.counts.len() }
 
@@ -132,8 +156,10 @@ pub enum Msg {
     Seek(f32)
     Step(f32)
     Fit
+    Spin
     Zoom { x: f32, y: f32, w: f32, h: f32, dy: f32 }
-    Grab { x: f32, y: f32, w: f32, h: f32 }
+    /// `pan` slides the 3D view instead of turning it; the flat view always slides.
+    Grab { x: f32, y: f32, w: f32, h: f32, pan: bool }
     Point { x: f32, y: f32 }
     Drop
     Away
@@ -146,6 +172,13 @@ pub struct Player {
     pub playing: bool = true
     pub speed: u64 = 2
     pub cam: Cam = Cam { x: 0.0, y: 0.0, k: 1.0 }
+    /// The 3D view's camera; `cam` is the flat one's.
+    pub orbit: Orbit = Orbit {}
+    /// The 3D view turns by itself, which is most of what makes its depth readable.
+    pub spin: bool = false
+    pub panning: bool = false
+    /// `view_side` of the window when the drag began.
+    priv side: f32 = 1.0
     /// The camera follows the growth until the user pans or zooms.
     pub auto: bool = true
     pub mouse: Option<(f32, f32)> = .None
@@ -157,21 +190,36 @@ pub struct Player {
     priv fps_since: u64 = 0
 }
 
-pub fn Player.new(move b: Baked) -> Player { Player { clip: Clip.from(move b) } }
+pub fn Player.new(move clip: Clip) -> Player {
+    let spin = clip.deep
+    Player { clip: move clip, spin }
+}
 
 /// The fractional frame for the playback position.
 pub fn Player.frame(p: Player) -> f32 { p.t * (p.clip.frames() - 1).to_f32() }
 
-pub fn Player.auto_cam(p: Player, w: f32, h: f32) -> Cam {
+/// The radius the camera frames now.
+priv fn Player.reach_now(p: Player) -> f32 {
     let f = p.frame()
     let f0 = std.f32.floor(f).to_u64()
     let f1 = std.num.min(p.clip.frames() - 1, f0 + 1)
-    let mix = f - f0.to_f32()
-    let r = p.clip.reach[f0] + (p.clip.reach[f1] - p.clip.reach[f0]) * mix
-    Cam { x: 0.0, y: 0.0, k: std.f32.max(0.01, std.f32.min(w, h - BAR_H)) / 2.0 / (r * 1.06) }
+    p.clip.reach[f0] + (p.clip.reach[f1] - p.clip.reach[f0]) * (f - f0.to_f32())
+}
+
+/// The side of the largest square clear of the control bar.
+priv fn view_side(w: f32, h: f32) -> f32 { std.f32.max(1.0, std.f32.min(w, h - BAR_H)) }
+
+pub fn Player.auto_cam(p: Player, w: f32, h: f32) -> Cam {
+    Cam { x: 0.0, y: 0.0, k: std.f32.max(0.01, view_side(w, h) / 2.0 / (p.reach_now() * 1.06)) }
 }
 
 pub fn Player.cam_for(p: Player, w: f32, h: f32) -> Cam { if p.auto { p.auto_cam(w, h) } else { p.cam } }
+
+/// The orbit camera now. Turning it by hand doesn't stop it from backing away as the graph grows.
+pub fn Player.orbit_now(p: Player) -> Orbit {
+    if !p.auto { return p.orbit }
+    Orbit { yaw: p.orbit.yaw, pitch: p.orbit.pitch, dist: fit_dist(p.reach_now()) }
+}
 
 /// One moment of the animation, laid out for a `w` by `h` window.
 pub struct Shot {
@@ -179,11 +227,17 @@ pub struct Shot {
     pub n: u64
     pub e: u64
     pub u: f64
-    pub xy: Vec<f32>
+    /// Eye space: x right, y down, z away. The flat view has every z at 1.
+    pub eye: Vec<Vec3>
+    /// Screen points per eye unit at depth 1.
+    pub focal: f32
+    /// Screen points per layout unit at the middle of the graph.
+    pub k: f32
     pub deg: Vec<f32>
     /// Screen radius in points.
     pub rad: Vec<f32>
-    pub cam: Cam
+    /// How far each node has sunk into the background, 0 at the front of the graph and 1 at the back.
+    pub fog: Vec<f32>
     pub hover: Option<u64>
     /// The hovered node and its neighbours.
     pub lit: Vec<bool>
@@ -201,20 +255,19 @@ pub fn shot(p: Player, w: f32, h: f32) -> Shot {
     let n0 = c.meta.counts[f0]
     let a = c.start[f0]
     let b = c.start[f1]
-    let xy: Vec<f32> = []
+    let cam = p.cam_for(w, h)
+    let orbit = p.orbit_now()
+    let focal = if c.deep { focal_for(view_side(w, h)) } else { cam.k }
+    let k = if c.deep { focal / orbit.dist } else { cam.k }
+    let eye: Vec<Vec3> = []
     let n: u64 = 0
     while n < c.meta.counts[f1] && c.meta.nodes[n].birth.to_f64() <= u {
-        let x1 = c.xy[b + n * 2]
-        let y1 = c.xy[b + n * 2 + 1]
+        let at = c.point(b + n * 3)
         if n < n0 {
-            let x0 = c.xy[a + n * 2]
-            let y0 = c.xy[a + n * 2 + 1]
-            xy.push(x0 + (x1 - x0) * mix)
-            xy.push(y0 + (y1 - y0) * mix)
-        } else {
-            xy.push(x1)
-            xy.push(y1)
+            let from = c.point(a + n * 3)
+            at = Vec3 { x: from.x + (at.x - from.x) * mix, y: from.y + (at.y - from.y) * mix, z: from.z + (at.z - from.z) * mix }
         }
+        eye.push(if c.deep { orbit.eye(at) } else { Vec3 { x: at.x - cam.x, y: at.y - cam.y, z: 1.0 } })
         n += 1
     }
     let deg: Vec<f32> = Vec.filled(n, 0.0)
@@ -225,20 +278,35 @@ pub fn shot(p: Player, w: f32, h: f32) -> Shot {
         if g.b < n { deg[g.b] += 1.0 }
         e += 1
     }
-    let cam = p.cam_for(w, h)
-    let zoom = std.f32.pow(cam.k, 0.6)
+    let zoom = std.f32.pow(k, 0.6)
+    let reach = p.reach_now()
     let rad: Vec<f32> = []
-    for i in 0..n { rad.push(std.f32.max(1.6, std.f32.min(30.0, 3.2 * std.f32.sqrt(deg[i] + 1.0)) * zoom)) }
+    let fog: Vec<f32> = []
+    for i in 0..n {
+        let size = std.f32.max(1.6, std.f32.min(30.0, 3.2 * std.f32.sqrt(deg[i] + 1.0) * zoom))
+        if c.deep {
+            let z = std.f32.max(NEAR, eye[i].z)
+            rad.push(std.f32.clamp(size * orbit.dist / z, 0.8, 90.0))
+            fog.push(std.f32.clamp((z - orbit.dist + reach) / (2.0 * reach), 0.0, 1.0))
+        } else {
+            rad.push(size)
+            fog.push(0.0)
+        }
+    }
 
     let hover: Option<u64> = .None
     if p.mouse is .Some((sx, sy)) {
-        let mx = (sx - w / 2.0) / cam.k + cam.x
-        let my = (sy - h / 2.0) / cam.k + cam.y
         let best: f32 = 6.0
+        let best_z: f32 = 0.0
         for i in 0..n {
-            let d = std.f32.hypot(xy[i * 2] - mx, xy[i * 2 + 1] - my) * cam.k - rad[i]
-            if d < best {
+            if eye[i].z < NEAR { continue }
+            let at = project(eye[i], focal, w, h)
+            let d = std.f32.hypot(at.x - sx, at.y - sy) - rad[i]
+            // Under the pointer the front disc wins, as it hides the others. Beside it, the closest.
+            let front = d <= 0.0 && best <= 0.0 && eye[i].z != best_z
+            if (if front { eye[i].z < best_z } else { d < best }) {
                 best = d
+                best_z = eye[i].z
                 hover = .Some(i)
             }
         }
@@ -254,13 +322,18 @@ pub fn shot(p: Player, w: f32, h: f32) -> Shot {
             }
         }
     }
-    Shot { n, e, u, xy, deg, rad, cam, hover, lit, settled: f >= c.meta.grow.to_f32() }
+    Shot { n, e, u, eye, focal, k, deg, rad, fog, hover, lit, settled: f >= c.meta.grow.to_f32() }
 }
 
-/// Where a layout point lands on screen.
-priv fn screen(s: Shot, i: u64, w: f32, h: f32) -> ui.canvas.Pt {
-    ui.canvas.Pt.new((s.xy[i * 2] - s.cam.x) * s.cam.k + w / 2.0, (s.xy[i * 2 + 1] - s.cam.y) * s.cam.k + h / 2.0)
+/// Where an eye point in front of the lens lands on screen.
+priv fn project(e: Vec3, focal: f32, w: f32, h: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(e.x * focal / e.z + w / 2.0, e.y * focal / e.z + h / 2.0)
 }
+
+priv fn screen(s: Shot, i: u64, w: f32, h: f32) -> ui.canvas.Pt { project(s.eye[i], s.focal, w, h) }
+
+/// Whether node `i` is drawn, labelled and hoverable at all.
+priv fn Shot.shows(s: Shot, i: u64) -> bool { s.eye[i].z >= NEAR }
 
 /// One stroke for the graph canvases: a link, or a filled disc when `disc` is true.
 @derive(Copy)
@@ -270,30 +343,34 @@ priv struct Mark {
     r: f32
     ink: ui.Color
     disc: bool
+    z: f32
 }
 
 priv fn rgb_color(rgb: u32, a: f32) -> ui.Color { ui.Color.from_rgb(rgb, a) }
 
-/// The strokes for one moment, links first so nodes sit on top.
+/// The strokes for one moment: links first so nodes sit on top, or back to front in 3D.
 priv fn marks(p: Player, s: Shot, w: f32, h: f32) -> Vec<Mark> {
     let c = p.clip
     let rate = c.meta.total.to_f64() / SECONDS.to_f64() * SPEEDS[p.speed].to_f64()
     let out: Vec<Mark> = Vec.with_capacity(s.e + s.n * 2)
     let hovering = s.hover is .Some
-    let base = std.f32.min(0.34, 0.12 + 0.16 * s.cam.k)
+    let base = std.f32.min(0.34, 0.12 + 0.16 * s.k)
     let wire = ui.Color.srgb(148, 158, 184, 1.0)
     for j in 0..s.e {
         let g = c.meta.edges[j]
         if g.a >= s.n || g.b >= s.n { continue }
-        let pa = screen(s, g.a, w, h)
-        let pb = screen(s, g.b, w, h)
+        let .Some((ea, eb)) = clip_near(s.eye[g.a], s.eye[g.b]) else { continue }
+        let pa = project(ea, s.focal, w, h)
+        let pb = project(eb, s.focal, w, h)
+        let fog = (s.fog[g.a] + s.fog[g.b]) / 2.0
         if (pa.x < 0.0 && pb.x < 0.0) || (pa.x > w && pb.x > w) || (pa.y < 0.0 && pb.y < 0.0) || (pa.y > h && pb.y > h) { continue }
         let on = if s.hover is .Some(hv) { g.a == hv || g.b == hv } else { false }
         let fresh: f32 = if s.settled { 0.0 } else { std.f32.max(0.0, 1.0 - ((s.u - g.birth.to_f64()) / rate).to_f32() / 0.9) }
-        let al = if on { 0.85 } else if hovering { 0.04 } else { base + fresh * 0.5 }
-        out.push(Mark { a: pa, b: pb, r: if on { 1.4 } else { 1.0 }, ink: (if on { accent() } else { wire }).with_alpha(al), disc: false })
+        let al = if on { 0.85 } else if hovering { 0.04 } else { (base + fresh * 0.5) * (1.0 - 0.75 * fog) }
+        out.push(Mark { a: pa, b: pb, r: if on { 1.4 } else { 1.0 }, ink: (if on { accent() } else { wire }).with_alpha(al), disc: false, z: std.f32.max(ea.z, eb.z) })
     }
     for i in 0..s.n {
+        if !s.shows(i) { continue }
         let at = screen(s, i, w, h)
         let r0 = s.rad[i]
         if at.x < -r0 * 4.0 || at.x > w + r0 * 4.0 || at.y < -r0 * 4.0 || at.y > h + r0 * 4.0 { continue }
@@ -301,12 +378,17 @@ priv fn marks(p: Player, s: Shot, w: f32, h: f32) -> Vec<Mark> {
         let glow = std.f32.max(0.0, 1.0 - age / 0.9)
         let r = std.f32.max(1.0, r0 * std.f32.min(1.0, 0.3 + age * 3.0))
         let alpha: f32 = if !hovering || s.lit[i] { 1.0 } else { 0.14 }
-        let col = rgb_color(c.rgb[i], 1.0)
+        // Fog tints rather than fades, so a far node still hides what is behind it.
+        let col = rgb_color(c.rgb[i], 1.0).mix_srgb(bg(), 0.7 * s.fog[i])
+        let z = s.eye[i].z
         if glow > 0.02 {
-            out.push(Mark { a: at, b: at, r: r * (1.0 + 2.2 * glow), ink: col.mix_srgb(ui.Color.srgb(255, 255, 255, 1.0), 0.3).with_alpha(0.28 * glow * alpha), disc: true })
+            out.push(Mark { a: at, b: at, r: r * (1.0 + 2.2 * glow), ink: col.mix_srgb(ui.Color.srgb(255, 255, 255, 1.0), 0.3).with_alpha(0.28 * glow * alpha), disc: true, z })
         }
-        out.push(Mark { a: at, b: at, r, ink: col.mix_srgb(ui.Color.srgb(255, 255, 255, 1.0), 0.6 * glow).with_alpha(alpha), disc: true })
+        out.push(Mark { a: at, b: at, r, ink: col.mix_srgb(ui.Color.srgb(255, 255, 255, 1.0), 0.6 * glow).with_alpha(alpha), disc: true, z })
     }
+    // A link sorts by its far end and the sort is stable, so it goes under both nodes it joins, and
+    // a node's glow stays under the node.
+    if c.deep { out.sort_by { a, b => by_f32(b.z, a.z) } }
     out
 }
 
@@ -357,6 +439,7 @@ pub fn caption(p: Player, s: Shot) -> (str, str) {
 priv fn label_picks(s: Shot) -> Vec<u64> {
     let pick: Vec<u64> = []
     for i in 0..s.n {
+        if !s.shows(i) { continue }
         let want = if s.hover is .Some(hv) { s.lit[i] && i != hv } else { s.rad[i] > 5.5 }
         if want { pick.push(i) }
     }
@@ -388,11 +471,12 @@ priv fn label_layer(mut v: ui.View<Msg>, p: Player, s: Shot, w: f32, h: f32) {
             let font = ui.Font.aligned(size, if main { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center)
             let box = ui.Rect.new(at.x - 160.0, y, 320.0, size * 1.5)
             // A dark outline first, so a label stays readable over a tangle of links.
+            let fade: f32 = if s.hover is .Some { 1.0 } else { 1.0 - 0.75 * s.fog[i] }
             let halo: [(f32, f32); 4] = [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)]
             for (dx, dy) in halo {
-                let _ = v.paint_text(name, ui.PaintText { at: box, color: bg().with_alpha(0.85), font, shift_x: dx, shift_y: dy })
+                let _ = v.paint_text(name, ui.PaintText { at: box, color: bg().with_alpha(0.85 * fade), font, shift_x: dx, shift_y: dy })
             }
-            let _ = v.paint_text(name, ui.PaintText { at: box, color: if main { ui.Color.srgb(255, 255, 255, 1.0) } else { ui.Color.srgb(205, 209, 218, 1.0) }, font })
+            let _ = v.paint_text(name, ui.PaintText { at: box, color: if main { ui.Color.srgb(255, 255, 255, 1.0) } else { ui.Color.srgb(205, 209, 218, fade) }, font })
         }
     }
 }
@@ -463,8 +547,9 @@ priv fn hud(mut v: ui.View<Msg>, p: Player, s: Shot, w: f32) {
         v.row("bar", ui.Box { gap: 12.0, align: .Center }) { mut v =>
             ui.kit.button(mut v, "play", if p.playing { "Pause" } else { "Play" }, ui.kit.ButtonStyle {}, .Dark, Msg.Toggle)
             ui.kit.segments(mut v, "speed", SPEED_LABELS, p.speed, 320.0, .Dark) { i => Msg.Speed(i) }
-            track(mut v, p, std.f32.max(120.0, w - 48.0 - 90.0 - 320.0 - 70.0 - 64.0 - 4.0 * 12.0))
+            track(mut v, p, std.f32.max(120.0, w - 48.0 - 90.0 - 320.0 - 70.0 - 64.0 - 4.0 * 12.0 - (if p.clip.deep { 112.0 } else { 0.0 })))
             ui.kit.button(mut v, "fit", "Fit", ui.kit.ButtonStyle {}, .Dark, Msg.Fit)
+            if p.clip.deep { ui.kit.button(mut v, "spin", if p.spin { "Stop spin" } else { "Spin" }, ui.kit.ButtonStyle {}, .Dark, Msg.Spin) }
             v.text("fps", if p.fps > 0 { "${p.fps} fps" } else { "" }, muted)
         }
     }
@@ -490,7 +575,7 @@ pub fn draw_player(p: Player, mut v: ui.View<Msg>) {
     v.on_input { move ev =>
         match ev.kind {
             .Wheel { dy, .. } => ui.Reply.Send(Msg.Zoom { x: ev.x, y: ev.y, w: ev.rect.w, h: ev.rect.h, dy })
-            .Down { button: .Left, .. } => if ev.y > ev.rect.h - BAR_H { ui.Reply.Pass } else { ui.Reply.Send(Msg.Grab { x: ev.x, y: ev.y, w: ev.rect.w, h: ev.rect.h }) }
+            .Down { button, .. } => if ev.y > ev.rect.h - BAR_H { ui.Reply.Pass } else { ui.Reply.Send(Msg.Grab { x: ev.x, y: ev.y, w: ev.rect.w, h: ev.rect.h, pan: ev.mods.shift || button != .Left }) }
             .Move => ui.Reply.Send(Msg.Point { x: ev.x, y: ev.y })
             .Up { .. } => ui.Reply.Send(Msg.Drop)
             .Cancel => ui.Reply.Send(Msg.Drop)
@@ -501,12 +586,16 @@ pub fn draw_player(p: Player, mut v: ui.View<Msg>) {
     v.key(.Space, ui.Mods {}, Msg.Toggle)
     let fit_key: u32 = 'f'
     v.key(.Char { ch: fit_key }, ui.Mods {}, Msg.Fit)
+    let spin_key: u32 = 'r'
+    v.key(.Char { ch: spin_key }, ui.Mods {}, Msg.Spin)
     v.key(.Right, ui.Mods {}, Msg.Step(0.01))
     v.key(.Left, ui.Mods {}, Msg.Step(-0.01))
 }
 
+priv fn Player.spinning(p: Player) -> bool { p.spin && p.clip.deep }
+
 priv fn Player.schedule(mut p: Player, mut cmds: ui.Cmds<Msg>) {
-    if p.playing && !p.ticking {
+    if (p.playing || p.spinning()) && !p.ticking {
         p.ticking = true
         cmds.after(std.time.millis(TICK_MS), Msg.Tick)
     }
@@ -519,11 +608,14 @@ pub fn on_player(mut p: Player, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             let now = std.perf.now_ns()
             if p.last_ns == 0 { p.last_ns = now }
             if p.fps_since == 0 { p.fps_since = now }
+            let dt = std.f32.min(0.1, (now - p.last_ns).to_f32() / 1_000_000_000.0)
+            if p.spinning() && !p.dragging { p.orbit.yaw += dt * SPIN }
             if p.playing {
-                let dt = std.f32.min(0.1, (now - p.last_ns).to_f32() / 1_000_000_000.0)
                 let c = p.clip
                 p.t = std.f32.min(1.0, p.t + dt * SPEEDS[p.speed] / (SECONDS * c.frames().to_f32() / c.meta.grow.to_f32()))
                 if p.t >= 1.0 { p.playing = false }
+            }
+            if p.playing || p.spinning() {
                 p.fps_ticks += 1
                 if now - p.fps_since > 500_000_000 {
                     p.fps = p.fps_ticks * 1_000_000_000 / (now - p.fps_since)
@@ -551,23 +643,46 @@ pub fn on_player(mut p: Player, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             p.playing = false
         }
         .Fit => p.auto = true
+        .Spin => {
+            p.spin = !p.spin
+            p.last_ns = std.perf.now_ns()
+            p.schedule(mut cmds)
+        }
         .Zoom { x, y, w, h, dy } => {
+            p.mouse = .Some((x, y))
+            if p.clip.deep {
+                p.orbit = p.orbit_now()
+                p.orbit.dist = std.f32.clamp(p.orbit.dist * std.f32.exp(dy * 0.0015), 20.0, 40000.0)
+                p.auto = false
+                return
+            }
             let cam = p.cam_for(w, h)
             let k = std.f32.clamp(cam.k * std.f32.exp(-dy * 0.0015), 0.02, 12.0)
             let px = x - w / 2.0
             let py = y - h / 2.0
             p.cam = Cam { x: cam.x + px / cam.k - px / k, y: cam.y + py / cam.k - py / k, k }
             p.auto = false
-            p.mouse = .Some((x, y))
         }
-        .Grab { x, y, w, h } => {
-            p.cam = p.cam_for(w, h)
-            p.auto = false
+        .Grab { x, y, w, h, pan } => {
+            p.panning = pan
+            if !p.clip.deep || pan {
+                p.cam = p.cam_for(w, h)
+                p.orbit = p.orbit_now()
+                p.auto = false
+            }
+            p.side = view_side(w, h)
             p.dragging = true
             p.mouse = .Some((x, y))
         }
         .Point { x, y } => {
             if p.dragging && p.mouse is .Some((ox, oy)) {
+                if p.clip.deep && p.panning {
+                    let k = focal_for(p.side) / p.orbit.dist
+                    p.orbit = p.orbit.panned((x - ox) / k, (y - oy) / k)
+                } else if p.clip.deep {
+                    p.orbit = p.orbit.turned(x - ox, y - oy)
+                    if x != ox || y != oy { p.spin = false }
+                }
                 p.cam = Cam { x: p.cam.x - (x - ox) / p.cam.k, y: p.cam.y - (y - oy) / p.cam.k, k: p.cam.k }
             }
             p.mouse = .Some((x, y))
@@ -586,11 +701,12 @@ impl ui.App<Msg> for Player {
 }
 
 /// Opens the player window and runs it until it closes. Returns 2 if no window could be opened.
-pub fn play(move b: Baked, at: Option<f32>) -> u8 needs { ui.WindowHost } {
-    let p = Player.new(move b)
+pub fn play(move clip: Clip, at: Option<f32>) -> u8 needs { ui.WindowHost } {
+    let p = Player.new(move clip)
     if at is .Some(x) {
         p.t = x
         p.playing = false
+        p.spin = false
     }
     let sh = ui.Window.open(1280.0, 820.0, "Vault graph", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
     if !sh.is_open() { return 2 }

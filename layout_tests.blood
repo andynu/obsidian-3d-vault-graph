@@ -1,24 +1,27 @@
 namespace vaultgraph
 
 priv fn cloud(n: u64) -> Vec<f32> {
-    let s = Sim.new()
+    let s = Sim.new(false)
     for _ in 0..n { s.add(.None) }
     s.pos.clone()
 }
 
 /// The O(n^2) answer the tree approximates.
-priv fn exact(pos: [f32], i: u64) -> (f32, f32) {
+priv fn exact(pos: [f32], i: u64) -> (f32, f32, f32) {
     let fx: f32 = 0.0
     let fy: f32 = 0.0
-    for j in 0..pos.len() / 2 {
+    let fz: f32 = 0.0
+    for j in 0..pos.len() / 3 {
         if j == i { continue }
-        let dx = pos[i * 2] - pos[j * 2]
-        let dy = pos[i * 2 + 1] - pos[j * 2 + 1]
-        let k = 1.0 / std.f32.max(dx * dx + dy * dy, 30.0)
+        let dx = pos[i * 3] - pos[j * 3]
+        let dy = pos[i * 3 + 1] - pos[j * 3 + 1]
+        let dz = pos[i * 3 + 2] - pos[j * 3 + 2]
+        let k = 1.0 / std.f32.max(dx * dx + dy * dy + dz * dz, 30.0)
         fx += dx * k
         fy += dy * k
+        fz += dz * k
     }
-    (fx, fy)
+    (fx, fy, fz)
 }
 
 test "the tree holds every body" {
@@ -29,7 +32,7 @@ test "the tree holds every body" {
 }
 
 test "bodies on one spot do not recurse forever" {
-    let pos: Vec<f32> = [3.0, 4.0, 3.0, 4.0, 3.0, 4.0]
+    let pos: Vec<f32> = [3.0, 4.0, 5.0, 3.0, 4.0, 5.0, 3.0, 4.0, 5.0]
     let t = Tree.new()
     t.build(pos)
     assert t.mass[0] == 3.0
@@ -40,9 +43,9 @@ test "an opening angle of zero is the exact sum" {
     let t = Tree.new()
     t.build(pos)
     for i in 0..300u64 {
-        let (fx, fy) = t.push_on(i, pos[i * 2], pos[i * 2 + 1], 0.0)
-        let (ex, ey) = exact(pos, i)
-        assert (fx - ex).abs() < 0.001 && (fy - ey).abs() < 0.001
+        let (fx, fy, fz) = t.push_on(i, pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2], 0.0)
+        let (ex, ey, ez) = exact(pos, i)
+        assert (fx - ex).abs() < 0.001 && (fy - ey).abs() < 0.001 && (fz - ez).abs() < 0.001
     }
 }
 
@@ -53,24 +56,33 @@ test "the default opening angle stays close to the exact sum" {
     let err: f32 = 0.0
     let mag: f32 = 0.0
     for i in 0..400u64 {
-        let (fx, fy) = t.push_on(i, pos[i * 2], pos[i * 2 + 1], Forces {}.theta2)
-        let (ex, ey) = exact(pos, i)
-        err += std.f32.hypot(fx - ex, fy - ey)
-        mag += std.f32.hypot(ex, ey)
+        let (fx, fy, fz) = t.push_on(i, pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2], Forces {}.theta2)
+        let (ex, ey, ez) = exact(pos, i)
+        err += std.f32.hypot(std.f32.hypot(fx - ex, fy - ey), fz - ez)
+        mag += std.f32.hypot(std.f32.hypot(ex, ey), ez)
     }
     assert err / mag < 0.05
 }
 
-test "linked bodies end closer than strangers" {
+priv fn gap(pos: [f32], a: u64, b: u64) -> f32 {
+    std.f32.hypot(std.f32.hypot(pos[a * 3] - pos[b * 3], pos[a * 3 + 1] - pos[b * 3 + 1]), pos[a * 3 + 2] - pos[b * 3 + 2])
+}
+
+test "linked bodies end closer than strangers, flat or deep" {
     provide { std.tasks.PoolTasks } {
-        let s = Sim.new()
-        for _ in 0..6u64 { s.add(.None) }
-        let edges: Vec<Edge> = [Edge { a: 0, b: 1, birth: 0 }, Edge { a: 1, b: 2, birth: 0 }]
-        for e in edges { s.connect(e) }
-        for _ in 0..400u64 { s.step(edges, Forces {}, 0.3) }
-        let near = std.f32.hypot(s.pos[0] - s.pos[2], s.pos[1] - s.pos[3])
-        let far = std.f32.hypot(s.pos[0] - s.pos[8], s.pos[1] - s.pos[9])
-        assert near < far
-        for v in s.pos { assert v.is_finite() }
+        let kinds: [bool; 2] = [true, false]
+        for flat in kinds {
+            let s = Sim.new(flat)
+            for _ in 0..6u64 { s.add(.None) }
+            let edges: Vec<Edge> = [Edge { a: 0, b: 1, birth: 0 }, Edge { a: 1, b: 2, birth: 0 }]
+            for e in edges { s.connect(e) }
+            for _ in 0..400u64 { s.step(edges, Forces {}, 0.3) }
+            assert gap(s.pos, 0, 1) < gap(s.pos, 0, 4)
+            for v in s.pos { assert v.is_finite() }
+            let depth: f32 = 0.0
+            for i in 0..6u64 { depth = std.f32.max(depth, s.pos[i * 3 + 2].abs()) }
+            // A flat layout never leaves its plane, and a deep one really uses the third axis.
+            assert (depth == 0.0) == flat
+        }
     }
 }

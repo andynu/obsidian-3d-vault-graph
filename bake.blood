@@ -6,7 +6,6 @@ const VERSION: u8 = 1
 /// Frames during which notes arrive, then frames that only let the layout settle.
 pub const GROW_FRAMES: u64 = 600
 pub const REST_FRAMES: u64 = 60
-const STEPS: u64 = 6
 
 @derive(bind.Pack, std.Json, Eq)
 pub struct BakedNode {
@@ -80,47 +79,19 @@ pub fn decode(bytes: [u8]) -> Baked fails { std.Malformed, bind.TooLarge } {
     b
 }
 
-/// The neighbour each node is born beside: the other end of its first link to an older node.
-priv fn first_partner(g: Graph) -> Vec<Option<u64>> {
-    let out: Vec<Option<u64>> = []
-    for _ in 0..g.nodes.len() { out.push(.None) }
-    for e in g.edges {
-        let old = std.num.min(e.a, e.b)
-        let young = std.num.max(e.a, e.b)
-        if out[young] is .None { out[young] = .Some(old) }
-    }
-    out
-}
-
 pub fn bake(g: Graph, s: Settings, grow: u64, rest: u64) -> Baked needs { std.tasks.Tasks } {
-    let forces = Forces {}
-    let partner = first_partner(g)
-    let sim = Sim.new()
-    let counts: Vec<u64> = []
-    let frames: Vec<f32> = []
-    let edges_in: u64 = 0
-    for f in 0..grow + rest {
-        let until = if f + 1 >= grow { g.total } else { g.total * (f + 1) / grow }
-        let n = sim.pos.len() / 2
-        while n < g.nodes.len() && g.nodes[n].birth < until {
-            sim.add(partner[n])
-            n += 1
-        }
-        while edges_in < g.edges.len() && g.edges[edges_in].birth < until {
-            sim.connect(g.edges[edges_in])
-            edges_in += 1
-        }
-        let fade: f32 = if f < grow { 1.0 } else { 1.0 - (f - grow).to_f32() / rest.to_f32() }
-        for _ in 0..STEPS { sim.step(g.edges.view_of()[0..edges_in], forces, forces.alpha * fade) }
-        counts.push(n)
-        frames.append_copy(sim.pos)
-    }
-
+    let births: Vec<u64> = []
+    for n in g.nodes { births.push(n.birth) }
+    let frames = grow_layout(births, g.edges, g.total, grow, rest, true)
     let reach: f32 = 1.0
-    for v in frames { reach = std.f32.max(reach, v.abs()) }
+    for v in frames.pos { reach = std.f32.max(reach, v.abs()) }
     let scale = std.num.clamp((32767.0 / reach).to_u64(), 1, 64)
-    let pos = std.bytes.Bytes.with_capacity(frames.len() * 2)
-    for v in frames { pos.push_u16_le(std.f32.round(v * scale.to_f32()).to_i16().to_u16()) }
+    let pos = std.bytes.Bytes.with_capacity(frames.pos.len() / 3 * 4)
+    for i in 0..frames.pos.len() {
+        // The file is flat: z is always 0 here, so it isn't stored.
+        if i % 3 == 2 { continue }
+        pos.push_u16_le(std.f32.round(frames.pos[i] * scale.to_f32()).to_i16().to_u16())
+    }
 
     let nodes: Vec<BakedNode> = []
     for n in g.nodes {
@@ -135,7 +106,18 @@ pub fn bake(g: Graph, s: Settings, grow: u64, rest: u64) -> Baked needs { std.ta
     for e in g.edges { edges.push(BakedEdge { a: e.a, b: e.b, birth: e.birth }) }
     let groups: Vec<BakedGroup> = []
     for q in s.groups { groups.push(BakedGroup { label: q.label.clone(), color: q.color }) }
-    Baked { meta: Meta { total: g.total, grow, counts, scale, groups, nodes, edges }, pos: std.bytes.Bytes.into_vec(move pos) }
+    Baked { meta: Meta { total: g.total, grow, counts: move frames.counts, scale, groups, nodes, edges }, pos: std.bytes.Bytes.into_vec(move pos) }
+}
+
+/// Lays the same growth out again in three dimensions. A baked file already holds every node, link
+/// and birth the simulation needs, so this doesn't need the vault.
+pub fn deepen(m: Meta) -> Frames needs { std.tasks.Tasks } {
+    let births: Vec<u64> = []
+    for n in m.nodes { births.push(n.birth) }
+    let edges: Vec<Edge> = []
+    for e in m.edges { edges.push(Edge { a: e.a, b: e.b, birth: e.birth }) }
+    let grow = std.num.max(m.grow, 1)
+    grow_layout(births, edges, m.total, grow, std.num.max(m.counts.len(), grow) - grow, false)
 }
 
 /// The player page with the animation inside it: one file, no network.

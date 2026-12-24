@@ -1,0 +1,69 @@
+namespace vaultgraph
+
+// The 3D view's camera. It circles a target point and looks at it; eye space has x right, y down
+// and z away from the viewer, so a point's z is its distance in front of the camera.
+
+/// Half the angle of view, 25 degrees.
+const HALF_VIEW: f32 = 0.43633232
+/// Points closer than this are behind the lens.
+pub const NEAR: f32 = 0.5
+/// Straight up or down would make left and right meaningless.
+const MAX_PITCH: f32 = 1.5
+/// Radians per point dragged.
+const TURN: f32 = 0.006
+
+@derive(Copy, Eq)
+pub struct Vec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+@derive(Copy, Eq)
+pub struct Orbit {
+    pub yaw: f32 = 0.6
+    pub pitch: f32 = 0.35
+    pub dist: f32 = 1000.0
+    pub target: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+/// Screen points per layout unit at distance 1, for a view `side` points across.
+pub fn focal_for(side: f32) -> f32 { side / 2.0 / std.f32.tan(HALF_VIEW) }
+
+/// The distance from which a ball of radius `r` just fits the view.
+pub fn fit_dist(r: f32) -> f32 { r * 1.06 / std.f32.sin(HALF_VIEW) }
+
+/// A world point in eye space.
+pub fn Orbit.eye(o: Orbit, p: Vec3) -> Vec3 {
+    let (sy, cy) = (std.f32.sin(o.yaw), std.f32.cos(o.yaw))
+    let (sp, cp) = (std.f32.sin(o.pitch), std.f32.cos(o.pitch))
+    let x = p.x - o.target.x
+    let y = p.y - o.target.y
+    let z = p.z - o.target.z
+    let back = cy * z - sy * x
+    Vec3 { x: cy * x + sy * z, y: cp * y - sp * back, z: o.dist + sp * y + cp * back }
+}
+
+/// Turns so that the near side of the graph follows the pointer.
+pub fn Orbit.turned(o: Orbit, dx: f32, dy: f32) -> Orbit {
+    Orbit { yaw: o.yaw - dx * TURN, pitch: std.f32.clamp(o.pitch + dy * TURN, -MAX_PITCH, MAX_PITCH), dist: o.dist, target: o.target }
+}
+
+/// Slides the target so that whatever is at its depth moves `dx`, `dy` layout units on screen.
+pub fn Orbit.panned(o: Orbit, dx: f32, dy: f32) -> Orbit {
+    let (sy, cy) = (std.f32.sin(o.yaw), std.f32.cos(o.yaw))
+    let (sp, cp) = (std.f32.sin(o.pitch), std.f32.cos(o.pitch))
+    // The inverse of the rotation in `eye`, for the offset (-dx, -dy, 0).
+    let back = sp * dy
+    let t = o.target
+    Orbit { yaw: o.yaw, pitch: o.pitch, dist: o.dist, target: Vec3 { x: t.x - cy * dx - sy * back, y: t.y - cp * dy, z: t.z - sy * dx + cy * back } }
+}
+
+/// The part of the segment `a` to `b` in front of the lens.
+pub fn clip_near(a: Vec3, b: Vec3) -> Option<(Vec3, Vec3)> {
+    if a.z < NEAR && b.z < NEAR { return .None }
+    if a.z >= NEAR && b.z >= NEAR { return .Some((a, b)) }
+    let t = (NEAR - a.z) / (b.z - a.z)
+    let cut = Vec3 { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: NEAR }
+    if a.z < NEAR { .Some((cut, b)) } else { .Some((a, cut)) }
+}

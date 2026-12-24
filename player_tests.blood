@@ -1,6 +1,6 @@
 namespace vaultgraph
 
-priv fn small_player() -> Player needs { std.tasks.Tasks } { Player.new(small_baked()) }
+priv fn small_player() -> Player needs { std.tasks.Tasks } { Player.new(Clip.from(small_baked())) }
 
 test "numbers group by thousands" {
     assert grouped(0) == "0"
@@ -22,10 +22,10 @@ test "positions decode to layout units, and every frame has a start" {
         for c in b.meta.counts { total += c }
         let first_x = i16_le(b.pos[0], b.pos[1]) / b.meta.scale.to_f32()
         let c = Clip.from(b.clone())
-        assert c.xy.len() == total * 2
+        assert c.pos.len() == total * 3
         assert c.start.len() == c.frames() + 1
-        assert c.start[c.frames()] == c.xy.len()
-        assert c.xy[0] == first_x
+        assert c.start[c.frames()] == c.pos.len()
+        assert c.pos[0] == first_x
         assert c.reach.len() == c.frames()
     }
 }
