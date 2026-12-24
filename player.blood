@@ -1,0 +1,603 @@
+namespace vaultgraph
+
+// The native player: one window that replays a baked animation on the GPU through `pkg/ui`.
+//
+// `Clip` turns the file into what drawing needs once. `shot` works out one moment (who is alive,
+// where, how big, what the pointer is over) as a pure function of the player and the window size,
+// so the window and the tests share it. `draw` then spends that on stacked canvases: a canvas box
+// holds at most `ui.canvas.CTX_STROKES` strokes, so links and nodes are spread over as many as
+// they need.
+
+/// Seconds the growth takes at 1x.
+const SECONDS: f32 = 30.0
+const SPEEDS: [f32; 6] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0]
+const SPEED_LABELS: [str; 6] = ["0.25x", "0.5x", "1x", "2x", "4x", "8x"]
+/// Height kept clear for the control bar when framing the graph.
+const BAR_H: f32 = 90.0
+const TICK_MS: i64 = 16
+const TAU: f32 = 6.2831855
+
+const TAG: u32 = 0xA78BFAu32
+const GONE: u32 = 0x6B7280u32
+const PLAIN: u32 = 0xC9CDD6u32
+
+priv fn bg() -> ui.Color { ui.Color.srgb(17, 19, 24, 1.0) }
+priv fn ink() -> ui.Color { ui.Color.srgb(226, 228, 233, 1.0) }
+priv fn dim() -> ui.Color { ui.Color.srgb(150, 156, 168, 1.0) }
+priv fn line_ink() -> ui.Color { ui.Color.srgb(48, 53, 64, 1.0) }
+priv fn accent() -> ui.Color { ui.Color.srgb(167, 139, 250, 1.0) }
+
+/// One entry in the colour key.
+pub struct KeyEntry {
+    pub label: str
+    pub rgb: u32
+}
+
+/// A baked animation made ready to draw: positions decoded once, frame offsets and camera reach
+/// worked out once.
+pub struct Clip {
+    pub meta: Meta
+    /// Every frame's positions in layout units, `(x, y)` per node, frame after frame.
+    pub xy: Vec<f32>
+    /// Where frame `f` starts in `xy`; one extra entry closes the last frame.
+    pub start: Vec<u64>
+    /// The radius that holds 98% of each frame's nodes, smoothed so the camera never twitches.
+    pub reach: Vec<f32>
+    pub rgb: Vec<u32>
+    /// Indexes of real notes, in birth order, for the date line.
+    pub notes: Vec<u64>
+    pub key: Vec<KeyEntry>
+}
+
+priv fn i16_le(lo: u8, hi: u8) -> f32 {
+    let raw = (lo.to_u64() | (hi.to_u64() << 8)).to_i64()
+    (if raw >= 32768 { raw - 65536 } else { raw }).to_f32()
+}
+
+priv fn by_f32(a: f32, b: f32) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+pub fn node_rgb(m: Meta, n: BakedNode) -> u32 {
+    if n.kind == 1 { return TAG }
+    if n.kind == 2 { return GONE }
+    if n.group >= 0 && n.group.to_u64() < m.groups.len() { return m.groups[n.group.to_u64()].color.to_u32() }
+    PLAIN
+}
+
+pub fn Clip.from(move b: Baked) -> Clip {
+    let q: f32 = 1.0 / b.meta.scale.to_f32()
+    let xy: Vec<f32> = Vec.with_capacity(b.pos.len() / 2)
+    let i: u64 = 0
+    while i + 1 < b.pos.len() {
+        xy.push(i16_le(b.pos[i], b.pos[i + 1]) * q)
+        i += 2
+    }
+    let frames = b.meta.counts.len()
+    let start: Vec<u64> = [0]
+    for f in 0..frames { start.push(start[f] + b.meta.counts[f] * 2) }
+
+    let reach: Vec<f32> = []
+    for f in 0..frames {
+        let n = b.meta.counts[f]
+        let d: Vec<f32> = Vec.with_capacity(n)
+        for k in 0..n {
+            let at = start[f] + k * 2
+            d.push(std.f32.hypot(xy[at], xy[at + 1]))
+        }
+        d.sort_by { a, b => by_f32(a, b) }
+        let r: f32 = if n == 0 { 0.0 } else { d[((n - 1).to_f32() * 0.98).to_u64()] }
+        reach.push(std.f32.max(120.0, r))
+    }
+    for _ in 0..2u64 {
+        for f in 1..frames { reach[f] = reach[f - 1] * 0.93 + reach[f] * 0.07 }
+    }
+
+    let rgb: Vec<u32> = []
+    let notes: Vec<u64> = []
+    for k in 0..b.meta.nodes.len() {
+        rgb.push(node_rgb(b.meta, b.meta.nodes[k]))
+        if b.meta.nodes[k].kind == 0 { notes.push(k) }
+    }
+    let key: Vec<KeyEntry> = []
+    for g in b.meta.groups {
+        let name = if g.label.starts_with("path:") { g.label[5..g.label.len()].clone() } else { g.label.clone() }
+        key.push(KeyEntry { label: if name.is_empty() { "other notes" } else { name }, rgb: g.color.to_u32() })
+    }
+    key.push(KeyEntry { label: "tags", rgb: TAG })
+    key.push(KeyEntry { label: "not written yet", rgb: GONE })
+    Clip { meta: move b.meta, xy, start, reach, rgb, notes, key }
+}
+
+pub fn Clip.frames(c: Clip) -> u64 { c.meta.counts.len() }
+
+/// Birth units reached by fractional frame `f`.
+pub fn Clip.units_at(c: Clip, f: f32) -> f64 {
+    let total = c.meta.total.to_f64()
+    std.f64.min(total, total * (f.to_f64() + 1.0) / c.meta.grow.to_f64())
+}
+
+@derive(Copy, Eq)
+pub struct Cam {
+    pub x: f32
+    pub y: f32
+    pub k: f32
+}
+
+@derive(Copy)
+pub enum Msg {
+    Tick
+    Toggle
+    Speed(u64)
+    Seek(f32)
+    Step(f32)
+    Fit
+    Zoom { x: f32, y: f32, w: f32, h: f32, dy: f32 }
+    Grab { x: f32, y: f32, w: f32, h: f32 }
+    Point { x: f32, y: f32 }
+    Drop
+    Away
+}
+
+pub struct Player {
+    pub clip: Clip
+    /// Playback position, 0 at the first frame and 1 at the last.
+    pub t: f32 = 0.0
+    pub playing: bool = true
+    pub speed: u64 = 2
+    pub cam: Cam = Cam { x: 0.0, y: 0.0, k: 1.0 }
+    /// The camera follows the growth until the user pans or zooms.
+    pub auto: bool = true
+    pub mouse: Option<(f32, f32)> = .None
+    pub dragging: bool = false
+    pub ticking: bool = false
+    pub last_ns: u64 = 0
+    pub fps: u64 = 0
+    priv fps_ticks: u64 = 0
+    priv fps_since: u64 = 0
+}
+
+pub fn Player.new(move b: Baked) -> Player { Player { clip: Clip.from(move b) } }
+
+/// The fractional frame for the playback position.
+pub fn Player.frame(p: Player) -> f32 { p.t * (p.clip.frames() - 1).to_f32() }
+
+pub fn Player.auto_cam(p: Player, w: f32, h: f32) -> Cam {
+    let f = p.frame()
+    let f0 = std.f32.floor(f).to_u64()
+    let f1 = std.num.min(p.clip.frames() - 1, f0 + 1)
+    let mix = f - f0.to_f32()
+    let r = p.clip.reach[f0] + (p.clip.reach[f1] - p.clip.reach[f0]) * mix
+    Cam { x: 0.0, y: 0.0, k: std.f32.max(0.01, std.f32.min(w, h - BAR_H)) / 2.0 / (r * 1.06) }
+}
+
+pub fn Player.cam_for(p: Player, w: f32, h: f32) -> Cam { if p.auto { p.auto_cam(w, h) } else { p.cam } }
+
+/// One moment of the animation, laid out for a `w` by `h` window.
+pub struct Shot {
+    /// Nodes and links alive now; they are the first `n` nodes and `e` links.
+    pub n: u64
+    pub e: u64
+    pub u: f64
+    pub xy: Vec<f32>
+    pub deg: Vec<f32>
+    /// Screen radius in points.
+    pub rad: Vec<f32>
+    pub cam: Cam
+    pub hover: Option<u64>
+    /// The hovered node and its neighbours.
+    pub lit: Vec<bool>
+    pub settled: bool
+}
+
+pub fn shot(p: Player, w: f32, h: f32) -> Shot {
+    let c = p.clip
+    let frames = c.frames()
+    let f = p.frame()
+    let f0 = std.f32.floor(f).to_u64()
+    let f1 = std.num.min(frames - 1, f0 + 1)
+    let mix = f - f0.to_f32()
+    let u = c.units_at(f)
+    let n0 = c.meta.counts[f0]
+    let a = c.start[f0]
+    let b = c.start[f1]
+    let xy: Vec<f32> = []
+    let n: u64 = 0
+    while n < c.meta.counts[f1] && c.meta.nodes[n].birth.to_f64() <= u {
+        let x1 = c.xy[b + n * 2]
+        let y1 = c.xy[b + n * 2 + 1]
+        if n < n0 {
+            let x0 = c.xy[a + n * 2]
+            let y0 = c.xy[a + n * 2 + 1]
+            xy.push(x0 + (x1 - x0) * mix)
+            xy.push(y0 + (y1 - y0) * mix)
+        } else {
+            xy.push(x1)
+            xy.push(y1)
+        }
+        n += 1
+    }
+    let deg: Vec<f32> = Vec.filled(n, 0.0)
+    let e: u64 = 0
+    while e < c.meta.edges.len() && c.meta.edges[e].birth.to_f64() <= u {
+        let g = c.meta.edges[e]
+        if g.a < n { deg[g.a] += 1.0 }
+        if g.b < n { deg[g.b] += 1.0 }
+        e += 1
+    }
+    let cam = p.cam_for(w, h)
+    let zoom = std.f32.pow(cam.k, 0.6)
+    let rad: Vec<f32> = []
+    for i in 0..n { rad.push(std.f32.max(1.6, std.f32.min(30.0, 3.2 * std.f32.sqrt(deg[i] + 1.0)) * zoom)) }
+
+    let hover: Option<u64> = .None
+    if p.mouse is .Some((sx, sy)) {
+        let mx = (sx - w / 2.0) / cam.k + cam.x
+        let my = (sy - h / 2.0) / cam.k + cam.y
+        let best: f32 = 6.0
+        for i in 0..n {
+            let d = std.f32.hypot(xy[i * 2] - mx, xy[i * 2 + 1] - my) * cam.k - rad[i]
+            if d < best {
+                best = d
+                hover = .Some(i)
+            }
+        }
+    }
+    let lit: Vec<bool> = Vec.filled(n, false)
+    if hover is .Some(hv) {
+        lit[hv] = true
+        for j in 0..e {
+            let g = c.meta.edges[j]
+            if (g.a == hv || g.b == hv) && g.a < n && g.b < n {
+                lit[g.a] = true
+                lit[g.b] = true
+            }
+        }
+    }
+    Shot { n, e, u, xy, deg, rad, cam, hover, lit, settled: f >= c.meta.grow.to_f32() }
+}
+
+/// Where a layout point lands on screen.
+priv fn screen(s: Shot, i: u64, w: f32, h: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new((s.xy[i * 2] - s.cam.x) * s.cam.k + w / 2.0, (s.xy[i * 2 + 1] - s.cam.y) * s.cam.k + h / 2.0)
+}
+
+/// One stroke for the graph canvases: a link, or a filled disc when `disc` is true.
+@derive(Copy)
+priv struct Mark {
+    a: ui.canvas.Pt
+    b: ui.canvas.Pt
+    r: f32
+    ink: ui.Color
+    disc: bool
+}
+
+priv fn rgb_color(rgb: u32, a: f32) -> ui.Color { ui.Color.from_rgb(rgb, a) }
+
+/// The strokes for one moment, links first so nodes sit on top.
+priv fn marks(p: Player, s: Shot, w: f32, h: f32) -> Vec<Mark> {
+    let c = p.clip
+    let rate = c.meta.total.to_f64() / SECONDS.to_f64() * SPEEDS[p.speed].to_f64()
+    let out: Vec<Mark> = Vec.with_capacity(s.e + s.n * 2)
+    let hovering = s.hover is .Some
+    let base = std.f32.min(0.34, 0.12 + 0.16 * s.cam.k)
+    let wire = ui.Color.srgb(148, 158, 184, 1.0)
+    for j in 0..s.e {
+        let g = c.meta.edges[j]
+        if g.a >= s.n || g.b >= s.n { continue }
+        let pa = screen(s, g.a, w, h)
+        let pb = screen(s, g.b, w, h)
+        if (pa.x < 0.0 && pb.x < 0.0) || (pa.x > w && pb.x > w) || (pa.y < 0.0 && pb.y < 0.0) || (pa.y > h && pb.y > h) { continue }
+        let on = if s.hover is .Some(hv) { g.a == hv || g.b == hv } else { false }
+        let fresh: f32 = if s.settled { 0.0 } else { std.f32.max(0.0, 1.0 - ((s.u - g.birth.to_f64()) / rate).to_f32() / 0.9) }
+        let al = if on { 0.85 } else if hovering { 0.04 } else { base + fresh * 0.5 }
+        out.push(Mark { a: pa, b: pb, r: if on { 1.4 } else { 1.0 }, ink: (if on { accent() } else { wire }).with_alpha(al), disc: false })
+    }
+    for i in 0..s.n {
+        let at = screen(s, i, w, h)
+        let r0 = s.rad[i]
+        if at.x < -r0 * 4.0 || at.x > w + r0 * 4.0 || at.y < -r0 * 4.0 || at.y > h + r0 * 4.0 { continue }
+        let age: f32 = if s.settled { 9.0 } else { ((s.u - c.meta.nodes[i].birth.to_f64()) / rate).to_f32() }
+        let glow = std.f32.max(0.0, 1.0 - age / 0.9)
+        let r = std.f32.max(1.0, r0 * std.f32.min(1.0, 0.3 + age * 3.0))
+        let alpha: f32 = if !hovering || s.lit[i] { 1.0 } else { 0.14 }
+        let col = rgb_color(c.rgb[i], 1.0)
+        if glow > 0.02 {
+            out.push(Mark { a: at, b: at, r: r * (1.0 + 2.2 * glow), ink: col.mix_srgb(ui.Color.srgb(255, 255, 255, 1.0), 0.3).with_alpha(0.28 * glow * alpha), disc: true })
+        }
+        out.push(Mark { a: at, b: at, r, ink: col.mix_srgb(ui.Color.srgb(255, 255, 255, 1.0), 0.6 * glow).with_alpha(alpha), disc: true })
+    }
+    out
+}
+
+priv fn paint_marks(mut cx: ui.canvas.Ctx, ms: [Mark]) {
+    for m in ms {
+        if m.disc {
+            // A ring as wide as its radius covers the whole disc.
+            cx.arc(m.a, m.r / 2.0, 0.0, TAU, ui.canvas.StrokeStyle { width: m.r, ink: m.ink })
+        } else {
+            cx.line(m.a, m.b, ui.canvas.StrokeStyle { width: m.r, ink: m.ink, caps: ui.CAP_ROUND })
+        }
+    }
+}
+
+/// Thousands separated by commas.
+pub fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// "June 3, 2021" for a Unix time, in UTC.
+pub fn long_date(unix: i64) -> str {
+    let days = if unix >= 0 { unix / 86400 } else { (unix - 86399) / 86400 }
+    let d = std.time.civil_from_days(days)
+    "${std.time.month_long(d.month)} ${d.day.to_u64()}, ${d.year}"
+}
+
+/// The date of the newest note alive, and the counts line.
+pub fn caption(p: Player, s: Shot) -> (str, str) {
+    let c = p.clip
+    let lo: u64 = 0
+    let hi = c.notes.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if c.meta.nodes[c.notes[m]].birth.to_f64() <= s.u { lo = m + 1 } else { hi = m }
+    }
+    let date = if lo > 0 { long_date(c.meta.nodes[c.notes[lo - 1]].time) } else { "" }
+    let rest = if s.n >= lo { s.n - lo } else { 0 }
+    (date, "${grouped(lo)} notes, ${grouped(s.e)} links, ${grouped(rest)} tags and unwritten notes")
+}
+
+/// Which labels to show: the hovered node and its busiest neighbours, or else the busiest big nodes.
+priv fn label_picks(s: Shot) -> Vec<u64> {
+    let pick: Vec<u64> = []
+    for i in 0..s.n {
+        let want = if s.hover is .Some(hv) { s.lit[i] && i != hv } else { s.rad[i] > 5.5 }
+        if want { pick.push(i) }
+    }
+    pick.sort_by { a, b => by_f32(s.deg[b], s.deg[a]) }
+    let keep: u64 = if s.hover is .Some { 40 } else { 60 }
+    let out: Vec<u64> = []
+    if s.hover is .Some(hv) { out.push(hv) }
+    for i in 0..std.num.min(keep, pick.len()) { out.push(pick[i]) }
+    out
+}
+
+priv fn label_layer(mut v: ui.View<Msg>, p: Player, s: Shot, w: f32, h: f32) {
+    v.stack("labels", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let used: Vec<(f32, f32, f32)> = []
+        for i in label_picks(s) {
+            let at = screen(s, i, w, h)
+            let y = at.y + s.rad[i] + 4.0
+            if at.x < -80.0 || at.x > w + 80.0 || y < 0.0 || y > h - BAR_H { continue }
+            let main = if s.hover is .Some(hv) { i == hv } else { false }
+            let name = p.clip.meta.nodes[i].label
+            let size: f32 = if main { 15.0 } else { 12.0 }
+            let half = name.len().to_f32() * size * 0.29 + 4.0
+            let clash = false
+            for r in used {
+                if std.f32.abs(r.0 - at.x) < r.2 + half && std.f32.abs(r.1 - y) < 15.0 { clash = true }
+            }
+            if clash && !main { continue }
+            used.push((at.x, y, half))
+            let font = ui.Font.aligned(size, if main { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center)
+            let box = ui.Rect.new(at.x - 160.0, y, 320.0, size * 1.5)
+            // A dark outline first, so a label stays readable over a tangle of links.
+            let halo: [(f32, f32); 4] = [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)]
+            for (dx, dy) in halo {
+                let _ = v.paint_text(name, ui.PaintText { at: box, color: bg().with_alpha(0.85), font, shift_x: dx, shift_y: dy })
+            }
+            let _ = v.paint_text(name, ui.PaintText { at: box, color: if main { ui.Color.srgb(255, 255, 255, 1.0) } else { ui.Color.srgb(205, 209, 218, 1.0) }, font })
+        }
+    }
+}
+
+/// Year labels and month ticks under the timeline, from the notes' own dates.
+priv fn track(mut v: ui.View<Msg>, p: Player, tw: f32) {
+    let c = p.clip
+    let span = c.meta.grow.to_f32() / c.frames().to_f32()
+    v.stack("track", ui.Box { w: .Fixed(tw), h: .Fixed(44.0) }) { mut v =>
+        let year: i32 = 0
+        let month: u64 = 0
+        let free: f32 = -99.0
+        let ticks: Vec<(f32, bool)> = []
+        for k in c.notes {
+            let n = c.meta.nodes[k]
+            let days = if n.time >= 0 { n.time / 86400 } else { (n.time - 86399) / 86400 }
+            let d = std.time.civil_from_days(days)
+            let m = d.month.to_u64()
+            if d.year == year && m == month { continue }
+            let at = n.birth.to_f32() / c.meta.total.to_f32() * span * tw
+            let new_year = d.year != year
+            ticks.push((at, new_year))
+            if new_year && at > free {
+                let _ = v.paint_text("${d.year}", ui.PaintText { at: ui.Rect.new(at + 4.0, 4.0, 60.0, 14.0), color: dim(), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+                free = at + 40.0
+            }
+            year = d.year
+            month = m
+        }
+        let t = p.t
+        v.canvas("ticks", ui.Size { w: tw, h: 44.0 }) { mut cx, _ =>
+            let flat = ui.canvas.StrokeStyle { width: 4.0, ink: line_ink(), caps: ui.CAP_ROUND }
+            cx.line(ui.canvas.Pt.new(2.0, 30.0), ui.canvas.Pt.new(tw - 2.0, 30.0), flat)
+            for (at, major) in ticks {
+                let top: f32 = if major { 16.0 } else { 22.0 }
+                cx.line(ui.canvas.Pt.new(at, top), ui.canvas.Pt.new(at, 28.0), ui.canvas.StrokeStyle { width: 1.0, ink: if major { dim() } else { ui.Color.srgb(72, 78, 92, 1.0) } })
+            }
+            let x = std.f32.clamp(tw * t, 6.0, tw - 6.0)
+            cx.line(ui.canvas.Pt.new(2.0, 30.0), ui.canvas.Pt.new(std.f32.max(2.0, tw * t), 30.0), ui.canvas.StrokeStyle { width: 4.0, ink: accent(), caps: ui.CAP_ROUND })
+            cx.arc(ui.canvas.Pt.new(x, 30.0), 3.0, 0.0, TAU, ui.canvas.StrokeStyle { width: 6.0, ink: accent() })
+        }
+    }
+    v.on_drag { ev => .Some(Msg.Seek(ev.ratio_x())) }
+}
+
+priv fn hud(mut v: ui.View<Msg>, p: Player, s: Shot, w: f32) {
+    let (date, stats) = caption(p, s)
+    let title = v.style(ui.Style { font: ui.Font.sized(34.0, ui.FACE_SEMIBOLD), color: .Some(ink()) })
+    let muted = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(dim()) })
+    v.col("hud", ui.Box { h: .Fill, pad: ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 18.0, specified: true } }) { mut v =>
+        v.row("top", ui.Box { align: .Start }) { mut v =>
+            v.col("now", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                v.text("date", date, title)
+                v.text("stats", stats, muted)
+            }
+            v.space()
+            v.col("key", ui.Box { w: .Hug, gap: 2.0, align: .End }) { mut v =>
+                for i in 0..p.clip.key.len() {
+                    let e = p.clip.key[i]
+                    v.row("k$i", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("name", e.label, muted)
+                        v.rect("dot", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(rgb_color(e.rgb, 1.0)) }) })
+                    }
+                }
+            }
+        }
+        v.space()
+        v.row("bar", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            ui.kit.button(mut v, "play", if p.playing { "Pause" } else { "Play" }, ui.kit.ButtonStyle {}, .Dark, Msg.Toggle)
+            ui.kit.segments(mut v, "speed", SPEED_LABELS, p.speed, 320.0, .Dark) { i => Msg.Speed(i) }
+            track(mut v, p, std.f32.max(120.0, w - 48.0 - 90.0 - 320.0 - 70.0 - 64.0 - 4.0 * 12.0))
+            ui.kit.button(mut v, "fit", "Fit", ui.kit.ButtonStyle {}, .Dark, Msg.Fit)
+            v.text("fps", if p.fps > 0 { "${p.fps} fps" } else { "" }, muted)
+        }
+    }
+}
+
+pub fn draw_player(p: Player, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let w = vp.w
+    let h = vp.h
+    let s = shot(p, w, h)
+    let ms = marks(p, s, w, h)
+    let per = ui.canvas.CTX_STROKES
+    let chunks = (ms.len() + per - 1) / per
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(bg()) }) }) { mut v =>
+        for ci in 0..chunks {
+            let from = ci * per
+            let to = std.num.min(ms.len(), from + per)
+            v.canvas("g$ci", ui.Size { w, h }) { mut cx, _ => paint_marks(mut cx, ms.view_of()[from..to]) }
+        }
+        label_layer(mut v, p, s, w, h)
+        hud(mut v, p, s, w)
+    }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Wheel { dy, .. } => ui.Reply.Send(Msg.Zoom { x: ev.x, y: ev.y, w: ev.rect.w, h: ev.rect.h, dy })
+            .Down { button: .Left, .. } => if ev.y > ev.rect.h - BAR_H { ui.Reply.Pass } else { ui.Reply.Send(Msg.Grab { x: ev.x, y: ev.y, w: ev.rect.w, h: ev.rect.h }) }
+            .Move => ui.Reply.Send(Msg.Point { x: ev.x, y: ev.y })
+            .Up { .. } => ui.Reply.Send(Msg.Drop)
+            .Cancel => ui.Reply.Send(Msg.Drop)
+            .Leave => ui.Reply.Send(Msg.Away)
+            _ => ui.Reply.Pass
+        }
+    }
+    v.key(.Space, ui.Mods {}, Msg.Toggle)
+    let fit_key: u32 = 'f'
+    v.key(.Char { ch: fit_key }, ui.Mods {}, Msg.Fit)
+    v.key(.Right, ui.Mods {}, Msg.Step(0.01))
+    v.key(.Left, ui.Mods {}, Msg.Step(-0.01))
+}
+
+priv fn Player.schedule(mut p: Player, mut cmds: ui.Cmds<Msg>) {
+    if p.playing && !p.ticking {
+        p.ticking = true
+        cmds.after(std.time.millis(TICK_MS), Msg.Tick)
+    }
+}
+
+pub fn on_player(mut p: Player, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        .Tick => {
+            p.ticking = false
+            let now = std.perf.now_ns()
+            if p.last_ns == 0 { p.last_ns = now }
+            if p.fps_since == 0 { p.fps_since = now }
+            if p.playing {
+                let dt = std.f32.min(0.1, (now - p.last_ns).to_f32() / 1_000_000_000.0)
+                let c = p.clip
+                p.t = std.f32.min(1.0, p.t + dt * SPEEDS[p.speed] / (SECONDS * c.frames().to_f32() / c.meta.grow.to_f32()))
+                if p.t >= 1.0 { p.playing = false }
+                p.fps_ticks += 1
+                if now - p.fps_since > 500_000_000 {
+                    p.fps = p.fps_ticks * 1_000_000_000 / (now - p.fps_since)
+                    p.fps_ticks = 0
+                    p.fps_since = now
+                }
+            }
+            p.last_ns = now
+            p.schedule(mut cmds)
+        }
+        .Toggle => {
+            if !p.playing && p.t >= 1.0 { p.t = 0.0 }
+            p.playing = !p.playing
+            p.last_ns = std.perf.now_ns()
+            p.fps = 0
+            p.schedule(mut cmds)
+        }
+        .Speed(i) => p.speed = std.num.min(i, SPEEDS.len() - 1)
+        .Seek(x) => {
+            p.t = std.f32.clamp(x, 0.0, 1.0)
+            p.playing = false
+        }
+        .Step(d) => {
+            p.t = std.f32.clamp(p.t + d, 0.0, 1.0)
+            p.playing = false
+        }
+        .Fit => p.auto = true
+        .Zoom { x, y, w, h, dy } => {
+            let cam = p.cam_for(w, h)
+            let k = std.f32.clamp(cam.k * std.f32.exp(-dy * 0.0015), 0.02, 12.0)
+            let px = x - w / 2.0
+            let py = y - h / 2.0
+            p.cam = Cam { x: cam.x + px / cam.k - px / k, y: cam.y + py / cam.k - py / k, k }
+            p.auto = false
+            p.mouse = .Some((x, y))
+        }
+        .Grab { x, y, w, h } => {
+            p.cam = p.cam_for(w, h)
+            p.auto = false
+            p.dragging = true
+            p.mouse = .Some((x, y))
+        }
+        .Point { x, y } => {
+            if p.dragging && p.mouse is .Some((ox, oy)) {
+                p.cam = Cam { x: p.cam.x - (x - ox) / p.cam.k, y: p.cam.y - (y - oy) / p.cam.k, k: p.cam.k }
+            }
+            p.mouse = .Some((x, y))
+        }
+        .Drop => p.dragging = false
+        .Away => {
+            p.mouse = .None
+            p.dragging = false
+        }
+    }
+}
+
+impl ui.App<Msg> for Player {
+    fn draw(s: Player, mut v: ui.View<Msg>) { draw_player(s, mut v) }
+    fn on(mut s: Player, msg: Msg, mut cmds: ui.Cmds<Msg>) { on_player(mut s, msg, mut cmds) }
+}
+
+/// Opens the player window and runs it until it closes. Returns 2 if no window could be opened.
+pub fn play(move b: Baked, at: Option<f32>) -> u8 needs { ui.WindowHost } {
+    let p = Player.new(move b)
+    if at is .Some(x) {
+        p.t = x
+        p.playing = false
+    }
+    let sh = ui.Window.open(1280.0, 820.0, "Vault graph", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    let scene = ui.Scene.new<Msg>(1280.0, 820.0)
+    // `run_app` has no start hook, so the first tick goes in by hand and each tick books the next.
+    ui.dispatch(mut scene, mut p, Msg.Tick)
+    sh.run_app(mut scene, mut p, 16)
+    0
+}

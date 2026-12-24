@@ -3,7 +3,9 @@ namespace vaultgraph
 const USAGE: str = """
     usage:
       vaultgraph bake VAULT [OUT.vgraph]     read an Obsidian vault and compute the animation
-      vaultgraph view FILE.vgraph [OUT.html] write the player page; needs no vault
+      vaultgraph view FILE.vgraph [AT]       play it in a native window, or open paused at AT
+                                             (0 to 1); needs no vault
+      vaultgraph html FILE.vgraph [OUT.html] write the old browser player page instead
 
     """
 
@@ -27,20 +29,52 @@ priv fn bake_command(vault: str, out: str) needs { std.sys.Fs, std.sys.Stdio, st
     std.sys.Stdio.write_out("${g.nodes.len()} nodes, ${g.edges.len()} links\nread and linked in $read_ms ms, laid out ${b.meta.counts.len()} frames in $bake_ms ms\nwrote $out ($size KiB)\n")?
 }
 
-priv fn view_command(file: str, out: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, bind.TooLarge } {
+priv fn view_command(file: str, at: Option<f32>) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } fails { std.sys.IoError, std.Malformed, bind.TooLarge } {
+    let code = play(decode(std.sys.Fs.read(file)?)?, at)
+    if code == 2 { std.sys.Stdio.eprintln("vaultgraph: could not open a window") }
+    code
+}
+
+priv fn html_command(file: str, out: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, bind.TooLarge } {
     let b = decode(std.sys.Fs.read(file)?)?
     std.sys.write_text(out, page(b))?
     std.sys.Stdio.write_out("wrote $out; open it in a browser\n")?
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    if args.len() < 2 || args.len() > 3 || (args[0] != "bake" && args[0] != "view") {
+/// The arguments without the flags the window host reads for itself.
+pub fn app_args(all: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < all.len() {
+        if all[i] == "--headless-render" || all[i] == "--frames" { i += 2; continue }
+        if all[i] == "--headless-daemon" { i += 1; continue }
+        out.push(all[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost } {
+    let known = args.len() > 0 && (args[0] == "bake" || args[0] == "view" || args[0] == "html")
+    let at: Option<f32> = if args.len() == 3 && args[0] == "view" { .Some((std.num.parse_f64(args[2]) ?? -1.0).to_f32()) } else { .None }
+    if at is .Some(x) && !(x >= 0.0 && x <= 1.0) {
+        std.sys.Stdio.eprintln("vaultgraph: AT must be a number from 0 to 1")
+        return 2
+    }
+    if !known || args.len() < 2 || args.len() > 3 {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
     try {
-        if args[0] == "bake" { bake_command(args[1], args.get(2) ?? "graph.vgraph")? } else { view_command(args[1], args.get(2) ?? "graph.html")? }
-        0
+        if args[0] == "bake" {
+            bake_command(args[1], args.get(2) ?? "graph.vgraph")?
+            0
+        } else if args[0] == "html" {
+            html_command(args[1], args.get(2) ?? "graph.html")?
+            0
+        } else {
+            view_command(args[1], at)?
+        }
     } catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("vaultgraph: $path: $kind")
@@ -62,5 +96,5 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
-    provide { std.tasks.PoolTasks } { run(std.os.args()) }
+    provide { std.tasks.PoolTasks, ui.WindowHost } { run(app_args(std.os.args())) }
 }

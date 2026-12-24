@@ -1,0 +1,111 @@
+namespace vaultgraph
+
+priv fn small_player() -> Player needs { std.tasks.Tasks } { Player.new(small_baked()) }
+
+test "numbers group by thousands" {
+    assert grouped(0) == "0"
+    assert grouped(999) == "999"
+    assert grouped(1000) == "1,000"
+    assert grouped(1234567) == "1,234,567"
+}
+
+test "dates read as month, day and year" {
+    assert long_date(0) == "January 1, 1970"
+    assert long_date(1636761600) == "November 13, 2021"
+    assert long_date(-1) == "December 31, 1969"
+}
+
+test "positions decode to layout units, and every frame has a start" {
+    provide { std.tasks.PoolTasks } {
+        let b = small_baked()
+        let total: u64 = 0
+        for c in b.meta.counts { total += c }
+        let first_x = i16_le(b.pos[0], b.pos[1]) / b.meta.scale.to_f32()
+        let c = Clip.from(b.clone())
+        assert c.xy.len() == total * 2
+        assert c.start.len() == c.frames() + 1
+        assert c.start[c.frames()] == c.xy.len()
+        assert c.xy[0] == first_x
+        assert c.reach.len() == c.frames()
+    }
+}
+
+test "negative positions survive the little-endian decode" {
+    assert i16_le(0xFF, 0xFF) == -1.0
+    assert i16_le(0x00, 0x80) == -32768.0
+    assert i16_le(0xFF, 0x7F) == 32767.0
+}
+
+test "the last moment shows every node and link, and the first shows few" {
+    provide { std.tasks.PoolTasks } {
+        let p = small_player()
+        p.t = 1.0
+        let s = shot(p, 800.0, 600.0)
+        assert s.n == p.clip.meta.nodes.len()
+        assert s.e == p.clip.meta.edges.len()
+        assert s.settled
+        p.t = 0.0
+        assert shot(p, 800.0, 600.0).n < p.clip.meta.nodes.len()
+    }
+}
+
+test "the pointer over a node lights it and its neighbours" {
+    provide { std.tasks.PoolTasks } {
+        let p = small_player()
+        p.t = 1.0
+        let s = shot(p, 800.0, 600.0)
+        let at = screen(s, 0, 800.0, 600.0)
+        p.mouse = .Some((at.x, at.y))
+        let h = shot(p, 800.0, 600.0)
+        assert h.hover == Option<u64>.Some(0)
+        assert h.lit[0]
+        let g = p.clip.meta.edges[0]
+        let other = if g.a == 0 { g.b } else if g.b == 0 { g.a } else { 0 }
+        assert h.lit[other]
+    }
+}
+
+test "zooming keeps the point under the pointer still" {
+    provide { std.tasks.PoolTasks } {
+        let p = small_player()
+        p.t = 1.0
+        let before = p.cam_for(800.0, 600.0)
+        let wx = (300.0 - 400.0) / before.k + before.x
+        let cmds = ui.Cmds.new<Msg>()
+        on_player(mut p, Msg.Zoom { x: 300.0, y: 200.0, w: 800.0, h: 600.0, dy: -200.0 }, mut cmds)
+        assert !p.auto
+        assert p.cam.k > before.k
+        let after = (300.0 - 400.0) / p.cam.k + p.cam.x
+        assert std.f32.abs(after - wx) < 0.001
+        on_player(mut p, Msg.Fit, mut cmds)
+        assert p.auto
+    }
+}
+
+test "play books one tick at a time, and pause stops booking" {
+    provide { std.tasks.PoolTasks } {
+        let p = small_player()
+        let cmds = ui.Cmds.new<Msg>()
+        on_player(mut p, Msg.Tick, mut cmds)
+        assert p.ticking && cmds.len() == 1
+        on_player(mut p, Msg.Toggle, mut cmds)
+        assert !p.playing && cmds.len() == 1
+        on_player(mut p, Msg.Toggle, mut cmds)
+        assert p.playing && cmds.len() == 1
+        on_player(mut p, Msg.Seek(2.0), mut cmds)
+        assert p.t == 1.0 && !p.playing
+    }
+}
+
+test "a frame draws headless with no strokes dropped" {
+    provide { std.tasks.PoolTasks } {
+        let p = small_player()
+        p.t = 1.0
+        p.playing = false
+        let w = ui.Scene.open<Msg>(64, 1000.0, 700.0)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let _ = w.step(p, mut sh, ui.OutlineText {})
+        assert w.slab.v.decl.strokes.len() > p.clip.meta.edges.len()
+        for c in w.slab.v.decl.canvases { assert c.dropped == 0 }
+    }
+}
