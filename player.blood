@@ -34,6 +34,8 @@ const REGION_RGB: [u32; 12] = [
     0x3FD0D4u32, 0xF283D0u32, 0xA8D84Eu32, 0xD9886Au32, 0x8FB4C9u32, 0xD6D1B1u32,
 ]
 
+priv fn region_rgb(r: u64) -> u32 { if r == NO_REGION { GONE } else { REGION_RGB[r] } }
+
 priv fn bg() -> ui.Color { ui.Color.srgb(17, 19, 24, 1.0) }
 priv fn ink() -> ui.Color { ui.Color.srgb(226, 228, 233, 1.0) }
 priv fn dim() -> ui.Color { ui.Color.srgb(150, 156, 168, 1.0) }
@@ -432,7 +434,7 @@ priv fn marks(p: Player, s: Shot, w: f32, h: f32) -> Vec<Mark> {
         let r = std.f32.max(1.0, r0 * std.f32.min(1.0, 0.3 + age * 3.0))
         let alpha: f32 = if !hovering || s.lit[i] { 1.0 } else { 0.14 }
         // Fog tints rather than fades, so a far node still hides what is behind it.
-        let col = rgb_color(if p.cells is .Some(cl) { REGION_RGB[cl.of[i]] } else { c.rgb[i] }, 1.0).mix_srgb(bg(), 0.7 * s.fog[i])
+        let col = rgb_color(if p.cells is .Some(cl) { region_rgb(cl.of[i]) } else { c.rgb[i] }, 1.0).mix_srgb(bg(), 0.7 * s.fog[i])
         let z = s.eye[i].z
         if glow > 0.02 {
             out.push(Mark { a: at, b: at, r: r * (1.0 + 2.2 * glow), ink: col.mix_srgb(ui.Color.srgb(255, 255, 255, 1.0), 0.3).with_alpha(0.28 * glow * alpha), disc: true, z })
@@ -521,7 +523,7 @@ pub fn caption(p: Player, s: Shot) -> (str, str) {
     (date, "${grouped(kinds[0])} notes, ${grouped(s.links)} links, $tags${grouped(kinds[2])} unwritten notes")
 }
 
-priv fn is_seed(p: Player, i: u64) -> bool { if p.cells is .Some(c) { c.seeds[c.of[i]] == i } else { false } }
+priv fn is_seed(p: Player, i: u64) -> bool { if p.cells is .Some(c) { c.of[i] != NO_REGION && c.seeds[c.of[i]] == i } else { false } }
 
 /// Which labels to show: the hovered node and its busiest neighbours, or else the busiest big nodes.
 priv fn label_picks(p: Player, s: Shot) -> Vec<u64> {
@@ -623,13 +625,14 @@ priv fn color_key(mut v: ui.View<Msg>, p: Player, muted: ui.StyleId) {
     }
 }
 
-/// Share of the finished graph's visible links that join two regions, in percent. The lower it is,
+/// Share of the regions' visible links that join two of them, in percent. The lower it is,
 /// the better the regions match how the notes are linked.
 pub fn crossing(p: Player, cells: Cells) -> u64 {
     let all: u64 = 0
     let out: u64 = 0
     for e in p.clip.meta.edges {
         if !p.tags && (p.clip.meta.nodes[e.a].kind == 1 || p.clip.meta.nodes[e.b].kind == 1) { continue }
+        if cells.of[e.a] == NO_REGION { continue }
         all += 1
         if cells.of[e.a] != cells.of[e.b] { out += 1 }
     }
@@ -639,8 +642,10 @@ pub fn crossing(p: Player, cells: Cells) -> u64 {
 /// The regions, which replace the colour key while they are on. Clicking one shows it alone.
 priv fn region_list(mut v: ui.View<Msg>, p: Player, cells: Cells) {
     let size: Vec<u64> = Vec.filled(cells.seeds.len(), 0)
+    let loose: u64 = 0
     for i in 0..cells.of.len() {
-        if p.tags || p.clip.meta.nodes[i].kind != 1 { size[cells.of[i]] += 1 }
+        if !p.tags && p.clip.meta.nodes[i].kind == 1 { continue }
+        if cells.of[i] == NO_REGION { loose += 1 } else { size[cells.of[i]] += 1 }
     }
     let font = ui.Font.sized(14.0, ui.FACE_REGULAR)
     let small = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(dim()) })
@@ -654,6 +659,7 @@ priv fn region_list(mut v: ui.View<Msg>, p: Player, cells: Cells) {
                 v.rect("dot", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(rgb_color(REGION_RGB[r], if on { 1.0 } else { 0.35 })) }) })
             }
         }
+        if loose > 0 { v.text("loose", "${grouped(loose)} not linked to any region", small) }
         v.text("crossing", "${crossing(p, cells)}% of links cross regions", small)
         v.text("hint", if p.pick is .Some { "click it again to show all" } else { "click one to see it alone" }, small)
     }

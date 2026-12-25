@@ -1,7 +1,8 @@
 namespace vaultgraph
 
-// Voronoi regions: the most linked notes are seeds, and every node belongs to the seed nearest to
-// it in the finished layout. A region keeps its members for the whole animation, so it can be
+// Voronoi regions: the most linked notes are seeds, and every node that some chain of links joins
+// to a seed belongs to the seed nearest to it in the finished layout. The rest drift wherever the
+// forces leave them, so the cell they float in says nothing about them and they get no region. A region keeps its members for the whole animation, so it can be
 // replayed on its own.
 
 /// The wall between regions `a` and `b`: a convex polygon halfway between their seeds.
@@ -11,10 +12,13 @@ pub struct Wall {
     pub poly: Vec<Vec3>
 }
 
+/// The region of a node that has none.
+pub const NO_REGION: u64 = 18446744073709551615
+
 pub struct Cells {
     /// The node each region grows from, busiest first.
     pub seeds: Vec<u64>
-    /// The region of every node.
+    /// The region of every node, or `NO_REGION`.
     pub of: Vec<u64>
     pub walls: Vec<Wall>
 }
@@ -122,6 +126,35 @@ pub fn walls_of(at: [Vec3], r: f32) -> Vec<Wall> {
     out
 }
 
+/// Which nodes some chain of links, tags included, joins to one of `seeds`.
+pub fn joined(m: Meta, seeds: [u64]) -> Vec<bool> {
+    let near: Vec<Vec<u64>> = []
+    for _ in 0..m.nodes.len() { near.push([]) }
+    for e in m.edges {
+        near[e.a].push(e.b)
+        near[e.b].push(e.a)
+    }
+    let seen: Vec<bool> = Vec.filled(m.nodes.len(), false)
+    let queue: Vec<u64> = []
+    for s in seeds {
+        seen[s] = true
+        queue.push(s)
+    }
+    let at: u64 = 0
+    while at < queue.len() {
+        let i = queue[at]
+        for j in 0..near[i].len() {
+            let k = near[i][j]
+            if !seen[k] {
+                seen[k] = true
+                queue.push(k)
+            }
+        }
+        at += 1
+    }
+    seen
+}
+
 /// Splits the finished layout into up to `k` regions.
 pub fn divide(c: Clip, k: u64) -> Cells {
     let last = c.frames() - 1
@@ -132,7 +165,8 @@ pub fn divide(c: Clip, k: u64) -> Cells {
     let at: Vec<Vec3> = []
     for s in seeds { at.push(pos[s]) }
     let of: Vec<u64> = []
-    for p in pos { of.push(nearest(at, p)) }
+    let linked = joined(c.meta, seeds)
+    for i in 0..pos.len() { of.push(if linked[i] { nearest(at, pos[i]) } else { NO_REGION }) }
     let walls = walls_of(at, reach * 1.05)
     Cells { seeds, of, walls }
 }

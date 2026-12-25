@@ -115,3 +115,33 @@ test "the filters and the region list take real clicks without grabbing the grap
         assert !p.dragging
     }
 }
+
+test "a node with no chain of links to a hub has no region, and is hidden when one is picked" {
+    provide { std.tasks.PoolTasks } {
+        let notes: Vec<Note> = [
+            Note { path: "hub.md", time: 100, refs: scan("[[leaf]] [[mid]]") },
+            Note { path: "leaf.md", time: 200, refs: scan("") },
+            Note { path: "mid.md", time: 300, refs: scan("[[far]]") },
+            Note { path: "far.md", time: 400, refs: scan("") },
+            Note { path: "alone.md", time: 500, refs: scan("") },
+            Note { path: "pair1.md", time: 600, refs: scan("[[pair2]]") },
+            Note { path: "pair2.md", time: 700, refs: scan("") },
+        ]
+        let g = build(Vault { notes, attachments: Map.new() }, Settings.plain())
+        let p = Player.new(Clip.deepened(bake(g, Settings.plain(), 10, 3)))
+        p.t = 1.0
+        let cells = divide(p.clip, 1)
+        for i in 0..p.clip.meta.nodes.len() {
+            let name = p.clip.meta.nodes[i].label
+            let stray = name == "alone" || name.starts_with("pair")
+            assert (cells.of[i] == NO_REGION) == stray
+        }
+        p.cells = .Some(move cells)
+        assert shot(p, 800.0, 600.0).n == 7
+        assert marks(p, shot(p, 800.0, 600.0), 800.0, 600.0).len() > 0
+        send(mut p, Msg.Pick(0))
+        let shown: u64 = 0
+        for x in p.shown { if x { shown += 1 } }
+        assert shown == 4
+    }
+}
