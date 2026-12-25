@@ -1,5 +1,7 @@
 # Vault Graph
 
+[![Personal Software](https://andynu.com/personalsoftware/badge.svg)](https://andynu.com/personalsoftware/)
+
 Watch a folder of linked Markdown notes grow, from its first note to its last.
 It's made for [Obsidian](https://obsidian.md) vaults, but any folder of notes
 with `[[wikilinks]]` or Markdown links works.
