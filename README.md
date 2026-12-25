@@ -67,6 +67,7 @@ it can't apply.
 ## Command line
 
 ```sh
+blood pkg fetch                           # once, to download the libraries
 blood build -o vaultgraph
 
 ./vaultgraph open ~/notes                 # open the app on a folder

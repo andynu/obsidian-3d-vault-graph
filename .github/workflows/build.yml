@@ -35,6 +35,8 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh"
           sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Download the libraries
+        run: blood pkg fetch
       - name: Test
         run: blood test
       - name: Build the app

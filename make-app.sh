@@ -4,6 +4,7 @@ set -eu
 cd "$(dirname "$0")"
 PATH="$HOME/.blood/bin:$PATH"
 app="Vault Graph.app"
+blood pkg fetch
 blood build -o vaultgraph
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS"
