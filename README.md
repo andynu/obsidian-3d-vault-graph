@@ -11,15 +11,17 @@ your computer.
 
 ## Install
 
-You need a Mac with Apple silicon and macOS 15 or later. To build the app, first
-install [Blood](https://github.com/anomalyco/blood), then run this in a copy of
-this repository:
+You need a Mac with Apple silicon and macOS 15 or later.
 
-```sh
-./make-app.sh
-```
+1. Download [Vault-Graph-macos-arm64.zip](https://github.com/andynu/obsidian-3d-vault-graph/releases/latest/download/Vault-Graph-macos-arm64.zip)
+   and unzip it.
+2. Drag **Vault Graph** to Applications and open it. macOS will refuse, because
+   the app isn't notarized by Apple.
+3. Open **System Settings > Privacy & Security**, scroll down, and click
+   **Open Anyway**. You only need to do this once per download.
 
-That makes `Vault Graph.app`, which you can drag to Applications.
+To build it yourself instead, install [Blood](https://github.com/anomalyco/blood)
+and run `./make-app.sh` in a copy of this repository.
 
 ## Use
 
@@ -75,3 +77,10 @@ blood build -o vaultgraph
 ```
 
 Run the tests with `blood test`.
+
+To publish a release, set the same version in `package.blood` and `make-app.sh`,
+then push a tag such as `v0.1.0`. GitHub Actions builds the app and attaches it.
+
+## Licence
+
+[MIT](LICENSE)

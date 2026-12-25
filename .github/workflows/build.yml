@@ -1,0 +1,53 @@
+name: Build
+
+# Every push is tested and built. A tag like v0.1.0 also publishes a release.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.22
+  # The commit of that Blood release, the same one package.lock names.
+  BLOOD_COMMIT: 0d07ddcf89721ce27cff19f8a346029fc0f28937
+
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check that the tag matches the version
+        if: github.ref_type == 'tag'
+        run: |
+          grep -qF "version: \"${GITHUB_REF_NAME#v}\"" package.blood
+          grep -qF "<string>${GITHUB_REF_NAME#v}</string>" make-app.sh
+      - name: Install Blood
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Test
+        run: blood test
+      - name: Build the app
+        run: |
+          ./make-app.sh
+          codesign --verify --deep --strict "Vault Graph.app"
+          ditto -c -k --keepParent "Vault Graph.app" Vault-Graph-macos-arm64.zip
+          shasum -a 256 Vault-Graph-macos-arm64.zip | tee Vault-Graph-macos-arm64.zip.sha256
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Vault Graph ${GITHUB_REF_NAME#v}" --generate-notes \
+            Vault-Graph-macos-arm64.zip Vault-Graph-macos-arm64.zip.sha256
