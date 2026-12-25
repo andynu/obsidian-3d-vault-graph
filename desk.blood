@@ -1,0 +1,364 @@
+namespace vaultgraph
+
+// The whole app in one window: pick a folder, watch it bake, play it.
+//
+// `on` may not touch the disk or open a panel, so it only records what is wanted. `run_desk` lets
+// `Desk.work` do it between frames, on the turns that `Msg.Work` books. The simulation runs there
+// too, a slice at a time, so the window keeps drawing and Cancel keeps working.
+
+/// How long one turn may simulate before the window gets to draw. Each turn also waits a tick, so a
+/// shorter slice would spend much of the bake idle.
+const SLICE_NS: u64 = 40_000_000
+const VAULTS_SHOWN: u64 = 8
+
+pub struct VaultRef {
+    pub name: str
+    pub path: str
+}
+
+@derive(Copy, Eq)
+pub enum Ask {
+    ListVaults
+    PickFolder
+    PickSaved
+}
+
+/// A bake under way, or a switch between 2D and 3D.
+pub struct Job {
+    pub name: str
+    /// What to read first; `.None` when `grower` is all there is to do.
+    source: Option<str>
+    /// `source` is a baked file, not a folder of notes.
+    saved: bool
+    deep: bool
+    /// The screen saying so has been drawn, so reading may block it.
+    announced: bool
+    meta: Option<Meta>
+    grower: Option<Grower>
+    notice: str
+}
+
+pub struct Desk {
+    pub home: str = ""
+    pub vaults: Vec<VaultRef> = []
+    pub want_tags: bool = true
+    pub want_unwritten: bool = true
+    pub error: str = ""
+    pub job: Option<Job> = .None
+    pub player: Option<Player> = .None
+    /// The same graph in the other number of dimensions, once it has been worked out.
+    pub other: Option<Player> = .None
+    pub ask: Option<Ask> = .None
+    priv booked: bool = false
+    /// `work` may act: set by each `Msg.Work`, cleared by `work`.
+    priv due: bool = false
+}
+
+/// The vaults Obsidian knows about, the most recently opened first.
+pub fn parse_vaults(json: str) -> Vec<VaultRef> fails { std.json.Bad } {
+    let found: Vec<(u64, str)> = []
+    if std.json.Cursor.new(json).opt_field("vaults")? is .Some(list) {
+        let it = list
+        while it.next_field()? is .Some(f) {
+            let path = f.value.str_or("path", "")?
+            if !path.is_empty() { found.push((f.value.u64_or("ts", 0)?, path)) }
+        }
+    }
+    found.sort_by { a, b => b.0.cmp(a.0) }
+    let out: Vec<VaultRef> = []
+    for (_, path) in found { out.push(VaultRef { name: leaf(path), path: path.clone() }) }
+    out
+}
+
+priv fn Desk.start(mut d: Desk, path: str, saved: bool) {
+    d.error = ""
+    d.job = .Some(Job { name: leaf(path), source: .Some(path.clone()), saved, deep: true, announced: false, meta: .None, grower: .None, notice: "" })
+}
+
+/// Opens the app on `folder` straight away.
+pub fn Desk.open_folder(mut d: Desk, folder: str) {
+    let path = folder.clone()
+    while path.len() > 1 && path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    d.start(path, false)
+}
+
+priv fn Desk.book(mut d: Desk, mut cmds: ui.Cmds<Msg>) {
+    if (d.ask is .Some || d.job is .Some) && !d.booked {
+        d.booked = true
+        cmds.after(std.time.millis(TICK_MS), Msg.Work)
+    }
+}
+
+/// Shows `p`, keeping how the last player was set up.
+priv fn Desk.show(mut d: Desk, move p: Player) {
+    if d.player is .Some(old) {
+        p.t = old.t
+        p.playing = old.playing
+        p.speed = old.speed
+        p.tags = old.tags
+        p.notice = old.notice.clone()
+        p.split(old.regions)
+    }
+    d.other = move d.player
+    d.player = .Some(move p)
+}
+
+/// Hands a message to the player, if there is one.
+priv fn Desk.tell(mut d: Desk, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let .Some(p) = move d.player else { d.player = .None; return }
+    on_player(mut p, msg, mut cmds)
+    d.player = .Some(move p)
+}
+
+pub fn on_desk(mut d: Desk, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        .Work => {
+            d.booked = false
+            d.due = true
+            // The player that a job just finished has no tick booked yet.
+            let idle = if d.player is .Some(p) { !p.ticking } else { false }
+            if d.job is .None && idle { d.tell(Msg.Tick, mut cmds) }
+        }
+        .Home => {
+            d.job = .None
+            d.player = .None
+            d.other = .None
+            d.error = ""
+            d.ask = .Some(.ListVaults)
+        }
+        .Cancel => d.job = .None
+        .Choose(i) => if i < d.vaults.len() {
+            let path = d.vaults[i].path.clone()
+            d.start(path, false)
+        }
+        .PickFolder => d.ask = .Some(.PickFolder)
+        .PickSaved => d.ask = .Some(.PickSaved)
+        .WantTags => d.want_tags = !d.want_tags
+        .WantUnwritten => d.want_unwritten = !d.want_unwritten
+        .Deep(deep) => d.turn(deep, mut cmds)
+        _ => if d.job is .None { d.tell(msg, mut cmds) }
+    }
+    d.book(mut cmds)
+}
+
+/// Switches between 2D and 3D, working the other layout out the first time.
+priv fn Desk.turn(mut d: Desk, deep: bool, mut cmds: ui.Cmds<Msg>) {
+    let same = if d.player is .Some(p) { p.clip.deep == deep } else { true }
+    if same || d.job is .Some { return }
+    if d.other is .Some {
+        let .Some(next) = move d.other else { d.other = .None; return }
+        d.other = .None
+        // Its old tick has come and gone.
+        next.ticking = false
+        next.last_ns = 0
+        d.show(move next)
+        d.tell(Msg.Tick, mut cmds)
+        return
+    }
+    if d.player is .Some(p) {
+        let meta = p.clip.meta.clone()
+        let grower = Grower.of(meta, !deep)
+        d.job = .Some(Job { name: if deep { "3D" } else { "2D" }, source: .None, saved: false, deep, announced: true, meta: .Some(move meta), grower: .Some(move grower), notice: "" })
+    }
+}
+
+/// Reads what the job names. Returns the graph to lay out and what to tell the user about it.
+priv fn read_source(path: str, saved: bool, tags: bool, unwritten: bool) -> (Meta, str) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed, bind.TooLarge } {
+    if saved {
+        let b = decode(std.sys.Fs.read(path)?)?
+        return (move b.meta, "")
+    }
+    let s = vault_settings(path)?
+    s.show_tags = tags
+    s.show_unresolved = unwritten
+    let g = build(read_vault(path)?, s)
+    let notice: str = if s.unsupported.is_empty() { "" } else { "Not applied from this vault's graph filter: ${std.text.join(s.unsupported, "  ")}" }
+    (meta_of(g, s, GROW_FRAMES, REST_FRAMES), notice)
+}
+
+priv fn Desk.answer(mut d: Desk, ask: Ask) needs { std.sys.Fs, ui.desktop.Host } {
+    if ask == .ListVaults {
+        d.vaults = []
+        let text = std.sys.Fs.read_text(std.path.join(d.home, "Library/Application Support/obsidian/obsidian.json")) ?? "{}"
+        for v in parse_vaults(text) ?? [] {
+            if d.vaults.len() < VAULTS_SHOWN && (std.sys.Fs.exists(v.path) ?? false) { d.vaults.push(VaultRef { name: v.name.clone(), path: v.path.clone() }) }
+        }
+        return
+    }
+    let folder = ask == .PickFolder
+    try {
+        let got = if folder {
+            ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a folder of notes"), prompt: .Some("Animate"), can_choose_files: false, can_choose_directories: true })?
+        } else {
+            ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open a baked graph"), allowed_extensions: ["vgraph"] })?
+        }
+        if got is .Some(paths) {
+            if paths.len() > 0 { d.start(paths[0], !folder) }
+        }
+    } catch {
+        _ => d.error = "The file panel could not be opened."
+    }
+}
+
+/// Does what is due: answers a question, reads a folder, or simulates for one slice.
+pub fn Desk.work(mut d: Desk) needs { std.sys.Fs, std.tasks.Tasks, ui.desktop.Host } {
+    if !d.due { return }
+    d.due = false
+    if d.ask is .Some(a) {
+        d.ask = .None
+        d.answer(a)
+        return
+    }
+    let .Some(job) = move d.job else { d.job = .None; return }
+    d.job = .None
+    if !job.announced {
+        job.announced = true
+        d.job = .Some(move job)
+        return
+    }
+    if job.source is .Some(path) {
+        try {
+            let (meta, notice) = read_source(path, job.saved, d.want_tags, d.want_unwritten)?
+            if meta.nodes.is_empty() {
+                d.error = "There are no Markdown notes to show in ${job.name}."
+                return
+            }
+            job.grower = .Some(Grower.of(meta, !job.deep))
+            job.meta = .Some(move meta)
+            job.notice = notice
+        } catch {
+            std.sys.IoError { path, kind } => { d.error = "Could not read $path: $kind"; return }
+            std.json.Bad { .. } => { d.error = "The graph settings in ${job.name}/.obsidian are not valid JSON."; return }
+            std.Malformed { .. } => { d.error = "${job.name} is not a graph file this version wrote."; return }
+            bind.TooLarge { .. } => { d.error = "${job.name} is too large."; return }
+        }
+        job.source = .None
+        d.job = .Some(move job)
+        return
+    }
+    let .Some(g) = move job.grower else { return }
+    let until = std.perf.now_ns() + SLICE_NS
+    while !g.done() && std.perf.now_ns() < until { g.step() }
+    if !g.done() {
+        job.grower = .Some(move g)
+        d.job = .Some(move job)
+        return
+    }
+    let .Some(meta) = move job.meta else { return }
+    let f = move g.out
+    meta.counts = move f.counts
+    let p = Player.new(Clip.ready(move meta, move f.pos, job.deep))
+    p.notice = job.notice.clone()
+    d.show(move p)
+}
+
+/// A checkbox in the app's own accent: the kit's is red, which reads as an error here.
+priv fn check(mut v: ui.View<Msg>, key: str, label: str, on: bool, msg: Msg) {
+    let text = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(if on { ink() } else { dim() }) })
+    let box = v.style(ui.Style { bg: .Some(if on { accent() } else { line_ink() }), corners: .Rounded, radius: 4.0 })
+    v.row(key, ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.on_click(msg)
+        v.rect("box", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: box })
+        v.text("label", label, text)
+    }
+}
+
+priv fn draw_home(d: Desk, mut v: ui.View<Msg>) {
+    let title = v.style(ui.Style { font: ui.Font.sized(34.0, ui.FACE_SEMIBOLD), color: .Some(ink()) })
+    let name = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(ink()) })
+    let muted = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(dim()) })
+    let small = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(dim()) })
+    let bad = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(ui.Color.srgb(255, 130, 130, 1.0)) })
+    let card = v.style(ui.Style { bg: .Some(ui.Color.srgb(28, 31, 39, 1.0)), corners: .Rounded, radius: 10.0 })
+    v.text("title", "Vault graph", title)
+    v.text("about", "Watch a folder of linked notes grow, from its first note to its last.", muted)
+    for i in 0..d.vaults.len() {
+        let it = d.vaults[i]
+        v.col("v$i", ui.Box { w: .Fill, gap: 3.0, pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 12.0, specified: true }, style: card }) { mut v =>
+            v.on_click(Msg.Choose(i))
+            v.text("name", it.name, name)
+            v.text("path", it.path, small)
+        }
+    }
+    v.row("open", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        ui.kit.button(mut v, "folder", "Choose a folder...", ui.kit.ButtonStyle {}, .Dark, Msg.PickFolder)
+        ui.kit.button(mut v, "saved", "Open a baked graph...", ui.kit.ButtonStyle {}, .Dark, Msg.PickSaved)
+    }
+    v.row("wants", ui.Box { gap: 20.0, align: .Center }) { mut v =>
+        check(mut v, "tags", "Include tags", d.want_tags, Msg.WantTags)
+        check(mut v, "unwritten", "Include unwritten notes", d.want_unwritten, Msg.WantUnwritten)
+    }
+    if !d.error.is_empty() { v.text("error", d.error, bad) }
+}
+
+/// How far along the job is, from 0 to 1. Later frames hold more notes and take longer, so time
+/// goes roughly with the square of the frames done.
+pub fn Job.progress(j: Job) -> f32 {
+    if j.grower is .Some(g) {
+        let x = g.out.counts.len().to_f32() / std.num.max(g.frames(), 1).to_f32()
+        x * x
+    } else { 0.0 }
+}
+
+priv fn draw_job(j: Job, mut v: ui.View<Msg>) {
+    let title = v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD), color: .Some(ink()) })
+    let muted = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(dim()) })
+    let what = if j.grower is .None { "Reading ${j.name}" } else if j.meta is .Some(m) { "Laying out ${grouped(m.nodes.len())} notes and tags, ${grouped(m.edges.len())} links" } else { "" }
+    v.text("name", if j.announced && j.source is .None && j.notice.is_empty() && (j.name == "2D" || j.name == "3D") { "Switching to ${j.name}" } else { j.name }, title)
+    v.text("what", what, muted)
+    v.canvas("bar", ui.Size { w: 460.0, h: 6.0 }) { mut cx, _ =>
+        cx.line(ui.canvas.Pt.new(3.0, 3.0), ui.canvas.Pt.new(457.0, 3.0), ui.canvas.StrokeStyle { width: 6.0, ink: line_ink(), caps: ui.CAP_ROUND })
+        cx.line(ui.canvas.Pt.new(3.0, 3.0), ui.canvas.Pt.new(3.0 + 454.0 * j.progress(), 3.0), ui.canvas.StrokeStyle { width: 6.0, ink: accent(), caps: ui.CAP_ROUND })
+    }
+    v.row("stop", ui.Box { w: .Hug }) { mut v => ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle {}, .Dark, Msg.Cancel) }
+}
+
+pub fn draw_desk(d: Desk, mut v: ui.View<Msg>) {
+    if d.job is .None && d.player is .Some(p) {
+        draw_player(p, mut v)
+        return
+    }
+    v.col("screen", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { bg: .Some(bg()) }) }) { mut v =>
+        v.space()
+        v.col("middle", ui.Box { w: .Fixed(460.0), gap: 14.0 }) { mut v =>
+            if d.job is .Some(j) { draw_job(j, mut v) } else { draw_home(d, mut v) }
+        }
+        v.space()
+    }
+}
+
+impl ui.App<Msg> for Desk {
+    fn draw(s: Desk, mut v: ui.View<Msg>) { draw_desk(s, mut v) }
+    fn on(mut s: Desk, msg: Msg, mut cmds: ui.Cmds<Msg>) { on_desk(mut s, msg, mut cmds) }
+}
+
+/// Opens the window and runs it until it closes. Returns 2 if no window could be opened.
+pub fn run_desk(move d: Desk) -> u8 needs { ui.WindowHost, std.sys.Fs, std.tasks.Tasks, ui.desktop.Host } {
+    let sh = ui.Window.open(1280.0, 820.0, "Vault graph", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    let scene = ui.Scene.new<Msg>(1280.0, 820.0)
+    // The loop has no start hook, so the first turn goes in by hand and each turn books the next.
+    ui.dispatch(mut scene, mut d, Msg.Work)
+    // `ui.Window.run_app`, plus a call to `work` after each message.
+    let (drv, pump) = ui.engine.RunDriver.begin(mut sh, mut scene, 16)
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw_desk(d, mut scene.draft)
+                let (next, then) = ui.engine.RunDriver.after_draw(move drv, mut sh, mut scene, 16)
+                drv = move next
+                pump = move then
+            }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut scene)
+                on_desk(mut d, msg, mut sink)
+                d.work()
+                ui.dispatch_commit(mut scene, move sink)
+                pump = .Draw
+            }
+        }
+    }
+    0
+}

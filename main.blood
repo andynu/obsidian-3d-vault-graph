@@ -2,6 +2,8 @@ namespace vaultgraph
 
 const USAGE: str = """
     usage:
+      vaultgraph                             open the app and choose a folder there
+      vaultgraph open FOLDER                 open the app on a folder of notes
       vaultgraph bake VAULT [OUT.vgraph]     read an Obsidian vault and compute the animation
       vaultgraph view FILE.vgraph [AT]       play it in a native window, or open paused at AT
                                              (0 to 1); needs no vault
@@ -15,10 +17,15 @@ priv fn ms_since(t: u64) -> u64 { (std.perf.now_ns() - t) / 1_000_000 }
 
 priv fn read_or(path: str, fallback: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? fallback }
 
+/// What Obsidian's own graph view shows for this vault, or the defaults for a plain folder.
+pub fn vault_settings(vault: str) -> Settings needs { std.sys.Fs } fails { std.json.Bad } {
+    let config = std.path.join(vault, ".obsidian")
+    parse_settings(read_or(std.path.join(config, "graph.json"), "{}"), read_or(std.path.join(config, "app.json"), "{}"))?
+}
+
 priv fn bake_command(vault: str, out: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
     let t0 = std.perf.now_ns()
-    let config = std.path.join(vault, ".obsidian")
-    let s = parse_settings(read_or(std.path.join(config, "graph.json"), "{}"), read_or(std.path.join(config, "app.json"), "{}"))?
+    let s = vault_settings(vault)?
     for w in s.unsupported { std.sys.Stdio.eprintln("ignoring graph search term: $w") }
     let g = build(read_vault(vault)?, s)
     let read_ms = ms_since(t0)
@@ -31,14 +38,24 @@ priv fn bake_command(vault: str, out: str) needs { std.sys.Fs, std.sys.Stdio, st
     std.sys.Stdio.write_out("${g.nodes.len()} nodes, ${g.edges.len()} links\nread and linked in $read_ms ms, laid out ${b.meta.counts.len()} frames in $bake_ms ms\nwrote $out ($size KiB)\n")?
 }
 
-priv fn view_command(file: str, at: Option<f32>, deep: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost } fails { std.sys.IoError, std.Malformed, bind.TooLarge } {
+priv fn show(move d: Desk) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
+    let code = run_desk(move d)
+    if code == 2 { std.sys.Stdio.eprintln("vaultgraph: could not open a window") }
+    code
+}
+
+priv fn view_command(file: str, at: Option<f32>, deep: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } fails { std.sys.IoError, std.Malformed, bind.TooLarge } {
     let b = decode(std.sys.Fs.read(file)?)?
     let t = std.perf.now_ns()
     let clip = if deep { Clip.deepened(move b) } else { Clip.from(move b) }
     if deep { std.sys.Stdio.eprintln("laid out in 3D in ${ms_since(t)} ms") }
-    let code = play(move clip, at)
-    if code == 2 { std.sys.Stdio.eprintln("vaultgraph: could not open a window") }
-    code
+    let p = Player.new(move clip)
+    if at is .Some(x) {
+        p.t = x
+        p.playing = false
+        p.spin = false
+    }
+    show(Desk { player: .Some(move p) })
 }
 
 priv fn html_command(file: str, out: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, bind.TooLarge } {
@@ -60,7 +77,13 @@ pub fn app_args(all: Vec<str>) -> Vec<str> {
     out
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost } {
+priv fn run(args: Vec<str>, home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
+    if args.is_empty() { return show(Desk { home: home.clone(), ask: .Some(.ListVaults) }) }
+    if args.len() == 2 && args[0] == "open" {
+        let d = Desk { home: home.clone() }
+        d.open_folder(args[1])
+        return show(move d)
+    }
     let viewing = args.len() > 0 && (args[0] == "view" || args[0] == "view3d")
     let known = args.len() > 0 && (args[0] == "bake" || viewing || args[0] == "html")
     let at: Option<f32> = if args.len() == 3 && viewing { .Some((std.num.parse_f64(args[2]) ?? -1.0).to_f32()) } else { .None }
@@ -103,5 +126,6 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
-    provide { std.tasks.PoolTasks, ui.WindowHost } { run(app_args(std.os.args())) }
+    let home = std.sys.Env.var("HOME") ?? ""
+    provide { std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Live } { run(app_args(std.os.args()), home) }
 }

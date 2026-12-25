@@ -26,6 +26,7 @@ const TAG: u32 = 0xA78BFAu32
 const GONE: u32 = 0x6B7280u32
 const PLAIN: u32 = 0xC9CDD6u32
 
+const SPACE_LABELS: [str; 2] = ["2D", "3D"]
 const REGION_LABELS: [str; 4] = ["Off", "4", "8", "12"]
 const REGION_COUNTS: [u64; 4] = [0, 4, 8, 12]
 /// One colour per region, neighbours in the list kept far apart in hue.
@@ -104,7 +105,7 @@ pub fn Clip.deepened(move b: Baked) -> Clip needs { std.tasks.Tasks } {
     Clip.ready(move m, move f.pos, true)
 }
 
-priv fn Clip.ready(move m: Meta, move pos: Vec<f32>, deep: bool) -> Clip {
+pub fn Clip.ready(move m: Meta, move pos: Vec<f32>, deep: bool) -> Clip {
     let frames = m.counts.len()
     let start: Vec<u64> = [0]
     for f in 0..frames { start.push(start[f] + m.counts[f] * 3) }
@@ -178,6 +179,16 @@ pub enum Msg {
     Point { x: f32, y: f32 }
     Drop
     Away
+    /// The rest are the app's around the player; see `Desk`.
+    Work
+    Home
+    Cancel
+    Choose(u64)
+    PickFolder
+    PickSaved
+    WantTags
+    WantUnwritten
+    Deep(bool)
 }
 
 pub struct Player {
@@ -205,6 +216,8 @@ pub struct Player {
     pub pick: Option<u64> = .None
     /// Which nodes the toggles leave visible. `refresh` keeps it in step with them.
     pub shown: Vec<bool>
+    /// Something to tell the user about this graph, or empty.
+    pub notice: str = ""
     /// The camera's path while one region is shown alone; otherwise empty.
     priv focus: Vec<Framing> = []
     pub mouse: Option<(f32, f32)> = .None
@@ -220,6 +233,17 @@ pub fn Player.new(move clip: Clip) -> Player {
     let spin = clip.deep
     let shown: Vec<bool> = Vec.filled(clip.meta.nodes.len(), true)
     Player { clip: move clip, spin, shown }
+}
+
+/// Splits into `REGION_COUNTS[i]` regions and shows them all.
+pub fn Player.split(mut p: Player, i: u64) {
+    p.regions = std.num.min(i, REGION_COUNTS.len() - 1)
+    let k = REGION_COUNTS[p.regions]
+    let cells = divide(p.clip, k)
+    p.cells = if k == 0 || cells.seeds.is_empty() { .None } else { .Some(move cells) }
+    if p.pick is .Some { p.auto = true }
+    p.pick = .None
+    p.refresh()
 }
 
 /// Works out again what is visible and what the camera follows.
@@ -678,7 +702,10 @@ priv fn hud(mut v: ui.View<Msg>, p: Player, s: Shot, w: f32) {
                     ui.kit.button(mut v, "tags", if p.tags { "Hide tags" } else { "Show tags" }, ui.kit.ButtonStyle {}, .Dark, Msg.Tags)
                     v.text("regions-label", "Regions", muted)
                     ui.kit.segments(mut v, "regions", REGION_LABELS, p.regions, 190.0, .Dark) { i => Msg.Regions(i) }
+                    ui.kit.segments(mut v, "space", SPACE_LABELS, if p.clip.deep { 1 } else { 0 }, 100.0, .Dark) { i => Msg.Deep(i == 1) }
+                    ui.kit.button(mut v, "home", "Open another...", ui.kit.ButtonStyle {}, .Dark, Msg.Home)
                 }
+                if !p.notice.is_empty() { v.text("notice", p.notice, muted) }
             }
             v.space()
             if p.cells is .Some(cells) { region_list(mut v, p, cells) } else { color_key(mut v, p, muted) }
@@ -794,15 +821,7 @@ pub fn on_player(mut p: Player, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             p.tags = !p.tags
             p.refresh()
         }
-        .Regions(i) => {
-            p.regions = std.num.min(i, REGION_COUNTS.len() - 1)
-            let k = REGION_COUNTS[p.regions]
-            let cells = divide(p.clip, k)
-            p.cells = if k == 0 || cells.seeds.is_empty() { .None } else { .Some(move cells) }
-            if p.pick is .Some { p.auto = true }
-            p.pick = .None
-            p.refresh()
-        }
+        .Regions(i) => p.split(i)
         .Pick(r) => {
             p.pick = if p.pick == Option<u64>.Some(r) { .None } else { .Some(r) }
             p.auto = true
@@ -852,28 +871,11 @@ pub fn on_player(mut p: Player, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             p.mouse = .None
             p.dragging = false
         }
+        _ => ()
     }
 }
 
 impl ui.App<Msg> for Player {
     fn draw(s: Player, mut v: ui.View<Msg>) { draw_player(s, mut v) }
     fn on(mut s: Player, msg: Msg, mut cmds: ui.Cmds<Msg>) { on_player(mut s, msg, mut cmds) }
-}
-
-/// Opens the player window and runs it until it closes. Returns 2 if no window could be opened.
-pub fn play(move clip: Clip, at: Option<f32>) -> u8 needs { ui.WindowHost } {
-    let p = Player.new(move clip)
-    if at is .Some(x) {
-        p.t = x
-        p.playing = false
-        p.spin = false
-    }
-    let sh = ui.Window.open(1280.0, 820.0, "Vault graph", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
-    if !sh.is_open() { return 2 }
-    defer sh.close()
-    let scene = ui.Scene.new<Msg>(1280.0, 820.0)
-    // `run_app` has no start hook, so the first tick goes in by hand and each tick books the next.
-    ui.dispatch(mut scene, mut p, Msg.Tick)
-    sh.run_app(mut scene, mut p, 16)
-    0
 }

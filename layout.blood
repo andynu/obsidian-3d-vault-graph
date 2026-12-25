@@ -311,26 +311,46 @@ priv fn first_partner(n: u64, edges: [Edge]) -> Vec<Option<u64>> {
     out
 }
 
-/// Runs the simulation while bodies arrive over `grow` frames, then `rest` more to settle.
+/// The simulation while bodies arrive over `grow` frames, then `rest` more to settle. It advances
+/// one frame per `step`, so a window can stay alive around it.
+pub struct Grower {
+    births: Vec<u64>
+    edges: Vec<Edge>
+    partner: Vec<Option<u64>>
+    total: u64
+    grow: u64
+    rest: u64
+    sim: Sim
+    edges_in: u64
+    pub out: Frames
+}
+
 /// `births` and `edges` are sorted by birth, in units out of `total`.
-pub fn grow_layout(births: [u64], edges: [Edge], total: u64, grow: u64, rest: u64, flat: bool) -> Frames needs { std.tasks.Tasks } {
-    let forces = Forces {}
+pub fn Grower.new(move births: Vec<u64>, move edges: Vec<Edge>, total: u64, grow: u64, rest: u64, flat: bool) -> Grower {
     let partner = first_partner(births.len(), edges)
-    let sim = Sim.new(flat)
-    let counts: Vec<u64> = []
-    let pos: Vec<f32> = []
-    let edges_in: u64 = 0
-    for f in 0..grow + rest {
-        let until = if f + 1 >= grow { total } else { total * (f + 1) / grow }
-        while sim.len() < births.len() && births[sim.len()] < until { sim.add(partner[sim.len()]) }
-        while edges_in < edges.len() && edges[edges_in].birth < until {
-            sim.connect(edges[edges_in])
-            edges_in += 1
-        }
-        let fade: f32 = if f < grow { 1.0 } else { 1.0 - (f - grow).to_f32() / rest.to_f32() }
-        for _ in 0..STEPS { sim.step(edges[0..edges_in], forces, forces.alpha * fade) }
-        counts.push(sim.len())
-        pos.append_copy(sim.pos)
+    Grower { births: move births, edges: move edges, partner, total, grow, rest, sim: Sim.new(flat), edges_in: 0, out: Frames { counts: [], pos: [] } }
+}
+
+pub fn Grower.frames(g: Grower) -> u64 { g.grow + g.rest }
+
+pub fn Grower.done(g: Grower) -> bool { g.out.counts.len() >= g.frames() }
+
+pub fn Grower.step(mut g: Grower) needs { std.tasks.Tasks } {
+    let forces = Forces {}
+    let f = g.out.counts.len()
+    let until = if f + 1 >= g.grow { g.total } else { g.total * (f + 1) / g.grow }
+    while g.sim.len() < g.births.len() && g.births[g.sim.len()] < until { g.sim.add(g.partner[g.sim.len()]) }
+    while g.edges_in < g.edges.len() && g.edges[g.edges_in].birth < until {
+        g.sim.connect(g.edges[g.edges_in])
+        g.edges_in += 1
     }
-    Frames { counts, pos }
+    let fade: f32 = if f < g.grow { 1.0 } else { 1.0 - (f - g.grow).to_f32() / g.rest.to_f32() }
+    for _ in 0..STEPS { g.sim.step(g.edges.view_of()[0..g.edges_in], forces, forces.alpha * fade) }
+    g.out.counts.push(g.sim.len())
+    g.out.pos.append_copy(g.sim.pos)
+}
+
+pub fn Grower.finish(move g: Grower) -> Frames needs { std.tasks.Tasks } {
+    while !g.done() { g.step() }
+    move g.out
 }

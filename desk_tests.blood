@@ -1,0 +1,182 @@
+namespace vaultgraph
+
+priv const OBSIDIAN: str = "/home/Library/Application Support/obsidian/obsidian.json"
+
+priv fn write_vault() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/v/notes/.obsidian")?
+    std.sys.Fs.make_dir_all("/home/Library/Application Support/obsidian")?
+    std.sys.write_text("/v/notes/hub.md", "[[a]] [[b]] [[ghost]] #topic")?
+    std.sys.write_text("/v/notes/a.md", "[[hub]] #topic")?
+    std.sys.write_text("/v/notes/b.md", "[[a]]")?
+    // Obsidian's own view hides tags and unwritten notes here, and uses a term we can't apply.
+    std.sys.write_text("/v/notes/.obsidian/graph.json", "{\"search\":\"-line:x\",\"showTags\":false,\"hideUnresolved\":true}")?
+    std.sys.write_text(OBSIDIAN, "{\"vaults\":{\"1\":{\"path\":\"/v/gone\",\"ts\":9},\"2\":{\"path\":\"/v/notes\",\"ts\":5}}}")?
+}
+
+/// One message and the work it leaves, as `run_desk` does it. Returns how many messages it booked.
+priv fn turn(mut d: Desk, msg: Msg) -> u64 needs { std.sys.Fs, std.tasks.Tasks, ui.desktop.Host } {
+    let cmds = ui.Cmds.new<Msg>()
+    on_desk(mut d, msg, mut cmds)
+    d.work()
+    cmds.len()
+}
+
+/// Lets booked work run until nothing is left to do.
+priv fn settle(mut d: Desk) needs { std.sys.Fs, std.tasks.Tasks, ui.desktop.Host } {
+    let n: u64 = 0
+    while (d.booked || d.job is .Some || d.ask is .Some) && n < 10000 {
+        let _ = turn(mut d, Msg.Work)
+        n += 1
+    }
+    assert n < 10000
+}
+
+priv fn deep_now(d: Desk) -> Option<bool> { if d.player is .Some(p) { .Some(p.clip.deep) } else { .None } }
+
+test "vaults are listed newest first" {
+    let got = parse_vaults("{\"vaults\":{\"a\":{\"path\":\"/x/old\",\"ts\":1},\"b\":{\"path\":\"/x/new\",\"ts\":2}}}")?
+    assert got.len() == 2 && got[0].name == "new" && got[1].path == "/x/old"
+    assert parse_vaults("{}")?.is_empty()
+}
+
+test "the home screen lists vaults that still exist, and choosing one ends in a 3D player" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
+        write_vault()?
+        let d = Desk { home: "/home", ask: .Some(.ListVaults) }
+        settle(mut d)
+        assert d.vaults.len() == 1 && d.vaults[0].name == "notes"
+        assert turn(mut d, Msg.Choose(0)) == 1
+        settle(mut d)
+        assert d.error == ""
+        assert deep_now(d) == Option<bool>.Some(true)
+        if d.player is .Some(p) {
+            // The turn after the last of the work started playback.
+            assert p.ticking
+            let kinds: [u64; 3] = [0, 0, 0]
+            for n in p.clip.meta.nodes { kinds[n.kind] += 1 }
+            assert kinds == [3, 1, 1]
+            assert p.notice.contains("-line:x")
+        }
+    }
+}
+
+test "leaving out tags and unwritten notes is honoured" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
+        write_vault()?
+        let d = Desk {}
+        let _ = turn(mut d, Msg.WantTags)
+        let _ = turn(mut d, Msg.WantUnwritten)
+        d.open_folder("/v/notes/")
+        settle(mut d)
+        assert (if d.player is .Some(p) { p.clip.meta.nodes.len() == 3 } else { false })
+    }
+}
+
+test "the folder panel starts a bake, and cancelling it changes nothing" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
+        write_vault()?
+        let d = Desk {}
+        let _ = turn(mut d, Msg.PickFolder)
+        settle(mut d)
+        assert d.player is .None && d.error == ""
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/v/notes"]))
+        let _ = turn(mut d, Msg.PickFolder)
+        settle(mut d)
+        assert d.player is .Some
+        let calls = ui.desktop.MemoryDesktopCtrl.open_calls()
+        assert calls.len() == 2 && calls[1].can_choose_directories && !calls[1].can_choose_files
+    }
+}
+
+test "a folder without notes, a missing one and a bad file each say so on the home screen" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
+        std.sys.Fs.make_dir_all("/v/empty")?
+        std.sys.write_text("/v/bad.vgraph", "nope")?
+        let d = Desk {}
+        d.open_folder("/v/empty")
+        settle(mut d)
+        assert d.error.contains("no Markdown notes") && d.player is .None
+        d.open_folder("/v/missing")
+        settle(mut d)
+        assert d.error.contains("/v/missing") && d.player is .None
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/v/bad.vgraph"]))
+        let _ = turn(mut d, Msg.PickSaved)
+        settle(mut d)
+        assert d.error.contains("bad.vgraph") && d.player is .None
+    }
+}
+
+test "a baked file opens too" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
+        std.sys.Fs.make_dir_all("/v")?
+        std.sys.Fs.write("/v/g.vgraph", encode(small_baked()))?
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/v/g.vgraph"]))
+        let d = Desk {}
+        let _ = turn(mut d, Msg.PickSaved)
+        settle(mut d)
+        assert d.error == "" && deep_now(d) == Option<bool>.Some(true)
+    }
+}
+
+test "switching between 2D and 3D keeps the place and settings, and is instant the second time" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
+        let d = Desk { player: .Some(deep_player()) }
+        let _ = turn(mut d, Msg.Seek(0.5))
+        let _ = turn(mut d, Msg.Tags)
+        let _ = turn(mut d, Msg.Regions(1))
+        let _ = turn(mut d, Msg.Deep(false))
+        assert d.job is .Some
+        settle(mut d)
+        assert deep_now(d) == Option<bool>.Some(false)
+        if d.player is .Some(p) { assert p.t == 0.5 && !p.tags && p.regions == 1 && p.cells is .Some }
+        let _ = turn(mut d, Msg.Deep(true))
+        assert d.job is .None && deep_now(d) == Option<bool>.Some(true)
+        let _ = turn(mut d, Msg.Deep(false))
+        assert d.job is .None && deep_now(d) == Option<bool>.Some(false)
+    }
+}
+
+test "cancelling a switch goes back to the player, and cancelling a bake goes home" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
+        write_vault()?
+        let d = Desk { player: .Some(deep_player()) }
+        let _ = turn(mut d, Msg.Deep(false))
+        let _ = turn(mut d, Msg.Cancel)
+        assert d.job is .None && deep_now(d) == Option<bool>.Some(true)
+        let _ = turn(mut d, Msg.Home)
+        d.open_folder("/v/notes")
+        let _ = turn(mut d, Msg.Work)
+        let _ = turn(mut d, Msg.Cancel)
+        assert d.job is .None && d.player is .None
+    }
+}
+
+test "a sliced layout is the same as one run straight through" {
+    provide { std.tasks.PoolTasks } {
+        let b = small_baked()
+        let g = Grower.of(b.meta, false)
+        while !g.done() { g.step() }
+        assert g.out.pos == deepen(b.meta).pos
+    }
+}
+
+test "every screen draws, and a vault card takes a real click" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
+        let d = Desk { vaults: [VaultRef { name: "notes", path: "/v/notes" }], error: "oops" }
+        let w = ui.Scene.open<Msg>(64, 1200.0, 800.0)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let _ = w.step(d, mut sh, ui.OutlineText {})
+        let y: f32 = 150.0
+        while y < 700.0 && d.job is .None {
+            w.input(mut d, .Down { x: 600.0, y })
+            w.input(mut d, .Up { x: 600.0, y })
+            y += 10.0
+        }
+        assert d.job is .Some
+        let _ = w.step(d, mut sh, ui.OutlineText {})
+        let q = Desk { player: .Some(deep_player()) }
+        let w2 = ui.Scene.open<Msg>(64, 1200.0, 800.0)
+        let _ = w2.step(q, mut sh, ui.OutlineText {})
+        assert w2.slab.v.decl.strokes.len() > 0
+    }
+}
