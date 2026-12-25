@@ -1,0 +1,117 @@
+namespace vaultgraph
+
+priv fn send(mut p: Player, msg: Msg) {
+    let cmds = ui.Cmds.new<Msg>()
+    on_player(mut p, msg, mut cmds)
+}
+
+test "every corner of a wall is as near to both its seeds as to any other" {
+    let at: Vec<Vec3> = [at3(-50.0, 10.0, 5.0), at3(60.0, -20.0, 0.0), at3(0.0, 70.0, 30.0), at3(10.0, 0.0, -80.0), at3(-20.0, -60.0, 40.0)]
+    let walls = walls_of(at, 200.0)
+    assert walls.len() >= 6
+    for w in walls {
+        for q in w.poly {
+            let da = length(sub(q, at[w.a]))
+            assert std.f32.abs(da - length(sub(q, at[w.b]))) < 0.1
+            for o in at { assert length(sub(q, o)) > da - 0.1 }
+            assert length(q) < 200.1
+        }
+    }
+}
+
+test "seeds on one spot are not both used" {
+    provide { std.tasks.PoolTasks } {
+        let b = small_baked()
+        let pos: Vec<Vec3> = Vec.filled(b.meta.nodes.len(), at3(1.0, 2.0, 3.0))
+        assert pick_seeds(b.meta, pos, 4, 10.0).len() == 1
+    }
+}
+
+test "every node is in the region of its nearest seed, flat or deep, and seeds are notes" {
+    provide { std.tasks.PoolTasks } {
+        let players: Vec<Player> = [small_player(), deep_player()]
+        for p in players {
+            let c = divide(p.clip, 3)
+            assert c.seeds.len() == 3
+            assert c.of.len() == p.clip.meta.nodes.len()
+            for r in 0..3u64 {
+                assert c.of[c.seeds[r]] == r
+                assert p.clip.meta.nodes[c.seeds[r]].kind == 0
+            }
+        }
+    }
+}
+
+test "hiding tags hides them and their links, and moves no region" {
+    provide { std.tasks.PoolTasks } {
+        let p = deep_player()
+        p.t = 1.0
+        send(mut p, Msg.Regions(1))
+        let before = shot(p, 800.0, 600.0)
+        let of: Vec<u64> = if p.cells is .Some(c) { c.of.clone() } else { [] }
+        send(mut p, Msg.Tags)
+        let after = shot(p, 800.0, 600.0)
+        assert after.links < before.links
+        for i in 0..after.n { assert after.seen[i] == (p.clip.meta.nodes[i].kind != 1) }
+        send(mut p, Msg.Regions(1))
+        assert (if p.cells is .Some(c) { c.of == of } else { false })
+        send(mut p, Msg.Tags)
+        assert shot(p, 800.0, 600.0).links == before.links
+    }
+}
+
+test "picking a region shows only it, and picking it again or turning regions off shows all" {
+    provide { std.tasks.PoolTasks } {
+        let p = deep_player()
+        p.t = 1.0
+        send(mut p, Msg.Regions(1))
+        send(mut p, Msg.Pick(1))
+        let s = shot(p, 800.0, 600.0)
+        let of: Vec<u64> = if p.cells is .Some(c) { c.of.clone() } else { [] }
+        for i in 0..s.n { assert p.shown[i] == (of[i] == 1) }
+        send(mut p, Msg.Pick(1))
+        assert !p.shown.any({ x => !x })
+        send(mut p, Msg.Pick(0))
+        send(mut p, Msg.Regions(0))
+        assert p.pick is .None && p.cells is .None
+        assert !p.shown.any({ x => !x })
+        // A region with a late first note must still draw at the start.
+        send(mut p, Msg.Regions(1))
+        send(mut p, Msg.Pick(2))
+        p.t = 0.0
+        assert shot(p, 800.0, 600.0).k.is_finite()
+    }
+}
+
+/// Presses and releases on a grid over the top of the window until `done`. Returns whether it was.
+priv fn click_until(mut p: Player, x0: f32, x1: f32, done: |Player| -> bool) -> bool {
+    let w = ui.Scene.open<Msg>(64, 1200.0, 800.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step(p, mut sh, ui.OutlineText {})
+    let y: f32 = 20.0
+    while y < 260.0 {
+        let x = x0
+        while x < x1 {
+            w.input(mut p, .Down { x, y })
+            w.input(mut p, .Up { x, y })
+            if done(p) { return true }
+            x += 12.0
+        }
+        y += 6.0
+    }
+    false
+}
+
+test "the filters and the region list take real clicks without grabbing the graph" {
+    provide { std.tasks.PoolTasks } {
+        let p = deep_player()
+        p.t = 1.0
+        p.playing = false
+        p.spin = false
+        assert click_until(mut p, 24.0, 130.0, { q => !q.tags })
+        assert !p.dragging
+        assert click_until(mut p, 200.0, 460.0, { q => q.cells is .Some })
+        assert click_until(mut p, 1100.0, 1190.0, { q => q.pick is .Some })
+        assert !p.dragging
+    }
+}

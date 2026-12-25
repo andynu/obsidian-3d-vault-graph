@@ -1,0 +1,181 @@
+namespace vaultgraph
+
+// Voronoi regions: the most linked notes are seeds, and every node belongs to the seed nearest to
+// it in the finished layout. A region keeps its members for the whole animation, so it can be
+// replayed on its own.
+
+/// The wall between regions `a` and `b`: a convex polygon halfway between their seeds.
+pub struct Wall {
+    pub a: u64
+    pub b: u64
+    pub poly: Vec<Vec3>
+}
+
+pub struct Cells {
+    /// The node each region grows from, busiest first.
+    pub seeds: Vec<u64>
+    /// The region of every node.
+    pub of: Vec<u64>
+    pub walls: Vec<Wall>
+}
+
+/// Corners of the circle a wall starts as.
+const ROUND: u64 = 48
+
+priv fn sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+priv fn dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+/// `a + b * k`
+priv fn along(a: Vec3, b: Vec3, k: f32) -> Vec3 { Vec3 { x: a.x + b.x * k, y: a.y + b.y * k, z: a.z + b.z * k } }
+priv fn cross(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+pub fn length(a: Vec3) -> f32 { std.f32.sqrt(dot(a, a)) }
+
+/// The index of the nearest point. `at` must not be empty.
+pub fn nearest(at: [Vec3], p: Vec3) -> u64 {
+    let best: u64 = 0
+    let best_d: f32 = std.f32.INFINITY
+    for i in 0..at.len() {
+        let d = sub(at[i], p)
+        let d2 = dot(d, d)
+        if d2 < best_d {
+            best = i
+            best_d = d2
+        }
+    }
+    best
+}
+
+/// Up to `k` notes, most linked first. Tags are left out of the count, so hiding them changes no
+/// region. Hubs closer than `apart` to a busier one are passed over while others are left, since
+/// two seeds in one cluster would cut it in half.
+pub fn pick_seeds(m: Meta, pos: [Vec3], k: u64, apart: f32) -> Vec<u64> {
+    let deg: Vec<u64> = Vec.filled(m.nodes.len(), 0)
+    for e in m.edges {
+        if m.nodes[e.a].kind == 1 || m.nodes[e.b].kind == 1 { continue }
+        deg[e.a] += 1
+        deg[e.b] += 1
+    }
+    let order: Vec<u64> = []
+    for i in 0..m.nodes.len() {
+        if m.nodes[i].kind == 0 { order.push(i) }
+    }
+    order.sort_by { a, b => deg[b].cmp(deg[a]) }
+    let out: Vec<u64> = []
+    let gaps: [f32; 2] = [apart, 0.0]
+    for gap in gaps {
+        for i in order {
+            if out.len() >= k { break }
+            // Seeds on one spot would leave no plane between them.
+            if out.any({ s => length(sub(pos[s], pos[i])) <= std.f32.max(gap, 0.001) }) { continue }
+            out.push(i)
+        }
+    }
+    out.sort_by { a, b => deg[b].cmp(deg[a]) }
+    out
+}
+
+/// The part of a convex polygon nearer to `s` than to `o`.
+priv fn cut(poly: Vec<Vec3>, s: Vec3, o: Vec3) -> Vec<Vec3> {
+    let dir = sub(o, s)
+    let mid = along(s, dir, 0.5)
+    let out: Vec<Vec3> = []
+    for i in 0..poly.len() {
+        let p = poly[i]
+        let q = poly[(i + 1) % poly.len()]
+        let dp = dot(sub(p, mid), dir)
+        let dq = dot(sub(q, mid), dir)
+        if dp <= 0.0 { out.push(p) }
+        if (dp < 0.0 && dq > 0.0) || (dp > 0.0 && dq < 0.0) { out.push(along(p, sub(q, p), dp / (dp - dq))) }
+    }
+    out
+}
+
+/// Every wall inside the ball of radius `r` around the middle of the graph.
+pub fn walls_of(at: [Vec3], r: f32) -> Vec<Wall> {
+    let out: Vec<Wall> = []
+    for a in 0..at.len() {
+        for b in a + 1..at.len() {
+            let dir = sub(at[b], at[a])
+            let len = length(dir)
+            if len == 0.0 { continue }
+            let n = Vec3 { x: dir.x / len, y: dir.y / len, z: dir.z / len }
+            let off = dot(along(at[a], dir, 0.5), n)
+            if std.f32.abs(off) >= r { continue }
+            // The halfway plane cuts the ball in a circle; the other seeds then trim it.
+            let side = std.f32.sqrt(r * r - off * off)
+            let up = if std.f32.abs(n.z) < 0.9 { Vec3 { x: 0.0, y: 0.0, z: 1.0 } } else { Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+            let u = cross(n, up)
+            let ul = length(u)
+            u = Vec3 { x: u.x / ul, y: u.y / ul, z: u.z / ul }
+            let v = cross(n, u)
+            let mid = Vec3 { x: n.x * off, y: n.y * off, z: n.z * off }
+            let poly: Vec<Vec3> = []
+            for i in 0..ROUND {
+                let t = i.to_f32() / ROUND.to_f32() * TAU
+                poly.push(along(along(mid, u, std.f32.cos(t) * side), v, std.f32.sin(t) * side))
+            }
+            for c in 0..at.len() {
+                if c != a && c != b { poly = cut(poly, at[a], at[c]) }
+            }
+            if poly.len() >= 3 { out.push(Wall { a, b, poly }) }
+        }
+    }
+    out
+}
+
+/// Splits the finished layout into up to `k` regions.
+pub fn divide(c: Clip, k: u64) -> Cells {
+    let last = c.frames() - 1
+    let pos: Vec<Vec3> = []
+    for i in 0..c.meta.counts[last] { pos.push(c.point(c.start[last] + i * 3)) }
+    let reach = c.reach[last]
+    let seeds = pick_seeds(c.meta, pos, k, reach * 0.3)
+    let at: Vec<Vec3> = []
+    for s in seeds { at.push(pos[s]) }
+    let of: Vec<u64> = []
+    for p in pos { of.push(nearest(at, p)) }
+    let walls = walls_of(at, reach * 1.05)
+    Cells { seeds, of, walls }
+}
+
+/// Where the camera looks in one frame, and how much it takes in.
+@derive(Copy)
+pub struct Framing {
+    pub at: Vec3
+    pub r: f32
+}
+
+/// The camera's path for following only the nodes in `shown`, smoothed like `Clip.reach`.
+pub fn follow(c: Clip, shown: Vec<bool>) -> Vec<Framing> {
+    let raw: Vec<Option<Framing>> = []
+    for f in 0..c.frames() {
+        let sum = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        let n: f32 = 0.0
+        for i in 0..c.meta.counts[f] {
+            if shown[i] {
+                sum = along(sum, c.point(c.start[f] + i * 3), 1.0)
+                n += 1.0
+            }
+        }
+        if n == 0.0 { raw.push(.None); continue }
+        let mid = Vec3 { x: sum.x / n, y: sum.y / n, z: sum.z / n }
+        let d: Vec<f32> = []
+        for i in 0..c.meta.counts[f] {
+            if shown[i] { d.push(length(sub(c.point(c.start[f] + i * 3), mid))) }
+        }
+        d.sort_by { a, b => by_f32(a, b) }
+        raw.push(.Some(Framing { at: mid, r: std.f32.max(60.0, d[((n - 1.0) * 0.98).to_u64()]) }))
+    }
+    // Before its first note is born, wait where that note will appear.
+    let now = Framing { at: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, r: 120.0 }
+    for x in raw {
+        if x is .Some(v) { now = v; break }
+    }
+    let out: Vec<Framing> = []
+    for x in raw {
+        if x is .Some(v) {
+            now = Framing { at: along(now.at, sub(v.at, now.at), 0.1), r: now.r + (v.r - now.r) * 0.1 }
+        }
+        out.push(now)
+    }
+    out
+}

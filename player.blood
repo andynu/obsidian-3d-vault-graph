@@ -26,6 +26,14 @@ const TAG: u32 = 0xA78BFAu32
 const GONE: u32 = 0x6B7280u32
 const PLAIN: u32 = 0xC9CDD6u32
 
+const REGION_LABELS: [str; 4] = ["Off", "4", "8", "12"]
+const REGION_COUNTS: [u64; 4] = [0, 4, 8, 12]
+/// One colour per region, neighbours in the list kept far apart in hue.
+const REGION_RGB: [u32; 12] = [
+    0x5B9DFFu32, 0xFF9F43u32, 0x4CD187u32, 0xFF6B81u32, 0xB08CFFu32, 0xF5D547u32,
+    0x3FD0D4u32, 0xF283D0u32, 0xA8D84Eu32, 0xD9886Au32, 0x8FB4C9u32, 0xD6D1B1u32,
+]
+
 priv fn bg() -> ui.Color { ui.Color.srgb(17, 19, 24, 1.0) }
 priv fn ink() -> ui.Color { ui.Color.srgb(226, 228, 233, 1.0) }
 priv fn dim() -> ui.Color { ui.Color.srgb(150, 156, 168, 1.0) }
@@ -131,7 +139,7 @@ priv fn Clip.ready(move m: Meta, move pos: Vec<f32>, deep: bool) -> Clip {
     Clip { meta: move m, deep, pos, start, reach, rgb, notes, key }
 }
 
-priv fn Clip.point(c: Clip, at: u64) -> Vec3 { Vec3 { x: c.pos[at], y: c.pos[at + 1], z: c.pos[at + 2] } }
+pub fn Clip.point(c: Clip, at: u64) -> Vec3 { Vec3 { x: c.pos[at], y: c.pos[at + 1], z: c.pos[at + 2] } }
 
 pub fn Clip.frames(c: Clip) -> u64 { c.meta.counts.len() }
 
@@ -157,6 +165,11 @@ pub enum Msg {
     Step(f32)
     Fit
     Spin
+    Tags
+    /// Split into `REGION_COUNTS[i]` regions.
+    Regions(u64)
+    /// Show one region alone, or everything again if it already is.
+    Pick(u64)
     Zoom { x: f32, y: f32, w: f32, h: f32, dy: f32 }
     /// `pan` slides the 3D view instead of turning it; the flat view always slides.
     Grab { x: f32, y: f32, w: f32, h: f32, pan: bool }
@@ -181,6 +194,17 @@ pub struct Player {
     priv side: f32 = 1.0
     /// The camera follows the growth until the user pans or zooms.
     pub auto: bool = true
+    /// Tags and their links are drawn.
+    pub tags: bool = true
+    /// Index into `REGION_COUNTS`.
+    pub regions: u64 = 0
+    pub cells: Option<Cells> = .None
+    /// The region shown alone.
+    pub pick: Option<u64> = .None
+    /// Which nodes the toggles leave visible. `refresh` keeps it in step with them.
+    pub shown: Vec<bool>
+    /// The camera's path while one region is shown alone; otherwise empty.
+    priv focus: Vec<Framing> = []
     pub mouse: Option<(f32, f32)> = .None
     pub dragging: bool = false
     pub ticking: bool = false
@@ -192,25 +216,42 @@ pub struct Player {
 
 pub fn Player.new(move clip: Clip) -> Player {
     let spin = clip.deep
-    Player { clip: move clip, spin }
+    let shown: Vec<bool> = Vec.filled(clip.meta.nodes.len(), true)
+    Player { clip: move clip, spin, shown }
+}
+
+/// Works out again what is visible and what the camera follows.
+priv fn Player.refresh(mut p: Player) {
+    for i in 0..p.shown.len() {
+        let on = p.tags || p.clip.meta.nodes[i].kind != 1
+        if p.pick is .Some(r) && p.cells is .Some(c) { on = on && c.of[i] == r }
+        p.shown[i] = on
+    }
+    p.focus = if p.pick is .Some { follow(p.clip, p.shown) } else { [] }
 }
 
 /// The fractional frame for the playback position.
 pub fn Player.frame(p: Player) -> f32 { p.t * (p.clip.frames() - 1).to_f32() }
 
-/// The radius the camera frames now.
-priv fn Player.reach_now(p: Player) -> f32 {
+/// What the camera frames now: the whole graph, or the region shown alone.
+priv fn Player.framing(p: Player) -> Framing {
     let f = p.frame()
     let f0 = std.f32.floor(f).to_u64()
     let f1 = std.num.min(p.clip.frames() - 1, f0 + 1)
-    p.clip.reach[f0] + (p.clip.reach[f1] - p.clip.reach[f0]) * (f - f0.to_f32())
+    let mix = f - f0.to_f32()
+    if p.focus.is_empty() {
+        return Framing { at: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, r: p.clip.reach[f0] + (p.clip.reach[f1] - p.clip.reach[f0]) * mix }
+    }
+    let (a, b) = (p.focus[f0], p.focus[f1])
+    Framing { at: along(a.at, sub(b.at, a.at), mix), r: a.r + (b.r - a.r) * mix }
 }
 
 /// The side of the largest square clear of the control bar.
 priv fn view_side(w: f32, h: f32) -> f32 { std.f32.max(1.0, std.f32.min(w, h - BAR_H)) }
 
 pub fn Player.auto_cam(p: Player, w: f32, h: f32) -> Cam {
-    Cam { x: 0.0, y: 0.0, k: std.f32.max(0.01, view_side(w, h) / 2.0 / (p.reach_now() * 1.06)) }
+    let v = p.framing()
+    Cam { x: v.at.x, y: v.at.y, k: std.f32.max(0.01, view_side(w, h) / 2.0 / (v.r * 1.06)) }
 }
 
 pub fn Player.cam_for(p: Player, w: f32, h: f32) -> Cam { if p.auto { p.auto_cam(w, h) } else { p.cam } }
@@ -218,7 +259,8 @@ pub fn Player.cam_for(p: Player, w: f32, h: f32) -> Cam { if p.auto { p.auto_cam
 /// The orbit camera now. Turning it by hand doesn't stop it from backing away as the graph grows.
 pub fn Player.orbit_now(p: Player) -> Orbit {
     if !p.auto { return p.orbit }
-    Orbit { yaw: p.orbit.yaw, pitch: p.orbit.pitch, dist: fit_dist(p.reach_now()) }
+    let v = p.framing()
+    Orbit { yaw: p.orbit.yaw, pitch: p.orbit.pitch, dist: fit_dist(v.r), target: v.at }
 }
 
 /// One moment of the animation, laid out for a `w` by `h` window.
@@ -227,6 +269,10 @@ pub struct Shot {
     pub n: u64
     pub e: u64
     pub u: f64
+    /// Whether each node is drawn, labelled and hoverable at all.
+    pub seen: Vec<bool>
+    /// Visible links.
+    pub links: u64
     /// Eye space: x right, y down, z away. The flat view has every z at 1.
     pub eye: Vec<Vec3>
     /// Screen points per eye unit at depth 1.
@@ -260,6 +306,7 @@ pub fn shot(p: Player, w: f32, h: f32) -> Shot {
     let focal = if c.deep { focal_for(view_side(w, h)) } else { cam.k }
     let k = if c.deep { focal / orbit.dist } else { cam.k }
     let eye: Vec<Vec3> = []
+    let seen: Vec<bool> = []
     let n: u64 = 0
     while n < c.meta.counts[f1] && c.meta.nodes[n].birth.to_f64() <= u {
         let at = c.point(b + n * 3)
@@ -267,19 +314,24 @@ pub fn shot(p: Player, w: f32, h: f32) -> Shot {
             let from = c.point(a + n * 3)
             at = Vec3 { x: from.x + (at.x - from.x) * mix, y: from.y + (at.y - from.y) * mix, z: from.z + (at.z - from.z) * mix }
         }
-        eye.push(if c.deep { orbit.eye(at) } else { Vec3 { x: at.x - cam.x, y: at.y - cam.y, z: 1.0 } })
+        eye.push(if c.deep { orbit.eye(at) } else { flat_eye(cam, at) })
+        seen.push(p.shown[n] && eye[n].z >= NEAR)
         n += 1
     }
     let deg: Vec<f32> = Vec.filled(n, 0.0)
     let e: u64 = 0
+    let links: u64 = 0
     while e < c.meta.edges.len() && c.meta.edges[e].birth.to_f64() <= u {
         let g = c.meta.edges[e]
-        if g.a < n { deg[g.a] += 1.0 }
-        if g.b < n { deg[g.b] += 1.0 }
+        if g.a < n && g.b < n && p.shown[g.a] && p.shown[g.b] {
+            deg[g.a] += 1.0
+            deg[g.b] += 1.0
+            links += 1
+        }
         e += 1
     }
     let zoom = std.f32.pow(k, 0.6)
-    let reach = p.reach_now()
+    let reach = p.framing().r
     let rad: Vec<f32> = []
     let fog: Vec<f32> = []
     for i in 0..n {
@@ -299,7 +351,7 @@ pub fn shot(p: Player, w: f32, h: f32) -> Shot {
         let best: f32 = 6.0
         let best_z: f32 = 0.0
         for i in 0..n {
-            if eye[i].z < NEAR { continue }
+            if !seen[i] { continue }
             let at = project(eye[i], focal, w, h)
             let d = std.f32.hypot(at.x - sx, at.y - sy) - rad[i]
             // Under the pointer the front disc wins, as it hides the others. Beside it, the closest.
@@ -316,14 +368,16 @@ pub fn shot(p: Player, w: f32, h: f32) -> Shot {
         lit[hv] = true
         for j in 0..e {
             let g = c.meta.edges[j]
-            if (g.a == hv || g.b == hv) && g.a < n && g.b < n {
+            if (g.a == hv || g.b == hv) && g.a < n && g.b < n && p.shown[g.a] && p.shown[g.b] {
                 lit[g.a] = true
                 lit[g.b] = true
             }
         }
     }
-    Shot { n, e, u, eye, focal, k, deg, rad, fog, hover, lit, settled: f >= c.meta.grow.to_f32() }
+    Shot { n, e, u, seen, links, eye, focal, k, deg, rad, fog, hover, lit, settled: f >= c.meta.grow.to_f32() }
 }
+
+priv fn flat_eye(cam: Cam, at: Vec3) -> Vec3 { Vec3 { x: at.x - cam.x, y: at.y - cam.y, z: 1.0 } }
 
 /// Where an eye point in front of the lens lands on screen.
 priv fn project(e: Vec3, focal: f32, w: f32, h: f32) -> ui.canvas.Pt {
@@ -331,9 +385,6 @@ priv fn project(e: Vec3, focal: f32, w: f32, h: f32) -> ui.canvas.Pt {
 }
 
 priv fn screen(s: Shot, i: u64, w: f32, h: f32) -> ui.canvas.Pt { project(s.eye[i], s.focal, w, h) }
-
-/// Whether node `i` is drawn, labelled and hoverable at all.
-priv fn Shot.shows(s: Shot, i: u64) -> bool { s.eye[i].z >= NEAR }
 
 /// One stroke for the graph canvases: a link, or a filled disc when `disc` is true.
 @derive(Copy)
@@ -358,7 +409,7 @@ priv fn marks(p: Player, s: Shot, w: f32, h: f32) -> Vec<Mark> {
     let wire = ui.Color.srgb(148, 158, 184, 1.0)
     for j in 0..s.e {
         let g = c.meta.edges[j]
-        if g.a >= s.n || g.b >= s.n { continue }
+        if g.a >= s.n || g.b >= s.n || !p.shown[g.a] || !p.shown[g.b] { continue }
         let .Some((ea, eb)) = clip_near(s.eye[g.a], s.eye[g.b]) else { continue }
         let pa = project(ea, s.focal, w, h)
         let pb = project(eb, s.focal, w, h)
@@ -367,10 +418,12 @@ priv fn marks(p: Player, s: Shot, w: f32, h: f32) -> Vec<Mark> {
         let on = if s.hover is .Some(hv) { g.a == hv || g.b == hv } else { false }
         let fresh: f32 = if s.settled { 0.0 } else { std.f32.max(0.0, 1.0 - ((s.u - g.birth.to_f64()) / rate).to_f32() / 0.9) }
         let al = if on { 0.85 } else if hovering { 0.04 } else { (base + fresh * 0.5) * (1.0 - 0.75 * fog) }
+        // Links between regions step back, so each region reads as one thing.
+        if !on && p.cells is .Some(cl) && cl.of[g.a] != cl.of[g.b] { al *= 0.45 }
         out.push(Mark { a: pa, b: pb, r: if on { 1.4 } else { 1.0 }, ink: (if on { accent() } else { wire }).with_alpha(al), disc: false, z: std.f32.max(ea.z, eb.z) })
     }
     for i in 0..s.n {
-        if !s.shows(i) { continue }
+        if !s.seen[i] { continue }
         let at = screen(s, i, w, h)
         let r0 = s.rad[i]
         if at.x < -r0 * 4.0 || at.x > w + r0 * 4.0 || at.y < -r0 * 4.0 || at.y > h + r0 * 4.0 { continue }
@@ -379,17 +432,46 @@ priv fn marks(p: Player, s: Shot, w: f32, h: f32) -> Vec<Mark> {
         let r = std.f32.max(1.0, r0 * std.f32.min(1.0, 0.3 + age * 3.0))
         let alpha: f32 = if !hovering || s.lit[i] { 1.0 } else { 0.14 }
         // Fog tints rather than fades, so a far node still hides what is behind it.
-        let col = rgb_color(c.rgb[i], 1.0).mix_srgb(bg(), 0.7 * s.fog[i])
+        let col = rgb_color(if p.cells is .Some(cl) { REGION_RGB[cl.of[i]] } else { c.rgb[i] }, 1.0).mix_srgb(bg(), 0.7 * s.fog[i])
         let z = s.eye[i].z
         if glow > 0.02 {
             out.push(Mark { a: at, b: at, r: r * (1.0 + 2.2 * glow), ink: col.mix_srgb(ui.Color.srgb(255, 255, 255, 1.0), 0.3).with_alpha(0.28 * glow * alpha), disc: true, z })
         }
         out.push(Mark { a: at, b: at, r, ink: col.mix_srgb(ui.Color.srgb(255, 255, 255, 1.0), 0.6 * glow).with_alpha(alpha), disc: true, z })
     }
+    wall_marks(p, s, w, h, mut out)
     // A link sorts by its far end and the sort is stable, so it goes under both nodes it joins, and
     // a node's glow stays under the node.
     if c.deep { out.sort_by { a, b => by_f32(b.z, a.z) } }
     out
+}
+
+/// The outlines of the walls between regions. They belong to the finished layout, so they fade in
+/// while it settles.
+priv fn wall_marks(p: Player, s: Shot, w: f32, h: f32, mut out: Vec<Mark>) {
+    let c = p.clip
+    let .Some(cells) = p.cells else { return }
+    let grow = c.meta.grow.to_f32()
+    let rest = (c.frames() - 1).to_f32() - grow
+    let fade = if rest > 0.0 { std.f32.clamp((p.frame() - grow) / rest, 0.0, 1.0) } else { 1.0 }
+    if fade == 0.0 { return }
+    let cam = p.cam_for(w, h)
+    let orbit = p.orbit_now()
+    let reach = p.framing().r
+    // Three walls share each inner edge, so a full set needs a lighter hand than one region's.
+    let strong: f32 = if p.pick is .Some { 0.35 } else { 0.16 }
+    for wall in cells.walls {
+        if p.pick is .Some(r) && wall.a != r && wall.b != r { continue }
+        for i in 0..wall.poly.len() {
+            let a = wall.poly[i]
+            let b = wall.poly[(i + 1) % wall.poly.len()]
+            let (ea, eb) = if c.deep { (orbit.eye(a), orbit.eye(b)) } else { (flat_eye(cam, a), flat_eye(cam, b)) }
+            let .Some((fa, fb)) = clip_near(ea, eb) else { continue }
+            let z = std.f32.max(fa.z, fb.z)
+            let fog = if c.deep { std.f32.clamp((z - orbit.dist + reach) / (2.0 * reach), 0.0, 1.0) } else { 0.0 }
+            out.push(Mark { a: project(fa, s.focal, w, h), b: project(fb, s.focal, w, h), r: 1.2, ink: ink().with_alpha(strong * fade * (1.0 - 0.8 * fog)), disc: false, z })
+        }
+    }
 }
 
 priv fn paint_marks(mut cx: ui.canvas.Ctx, ms: [Mark]) {
@@ -431,16 +513,22 @@ pub fn caption(p: Player, s: Shot) -> (str, str) {
         if c.meta.nodes[c.notes[m]].birth.to_f64() <= s.u { lo = m + 1 } else { hi = m }
     }
     let date = if lo > 0 { long_date(c.meta.nodes[c.notes[lo - 1]].time) } else { "" }
-    let rest = if s.n >= lo { s.n - lo } else { 0 }
-    (date, "${grouped(lo)} notes, ${grouped(s.e)} links, ${grouped(rest)} tags and unwritten notes")
+    let kinds: [u64; 3] = [0, 0, 0]
+    for i in 0..s.n {
+        if p.shown[i] { kinds[c.meta.nodes[i].kind] += 1 }
+    }
+    let tags: str = if p.tags { "${grouped(kinds[1])} tags, " } else { "" }
+    (date, "${grouped(kinds[0])} notes, ${grouped(s.links)} links, $tags${grouped(kinds[2])} unwritten notes")
 }
 
+priv fn is_seed(p: Player, i: u64) -> bool { if p.cells is .Some(c) { c.seeds[c.of[i]] == i } else { false } }
+
 /// Which labels to show: the hovered node and its busiest neighbours, or else the busiest big nodes.
-priv fn label_picks(s: Shot) -> Vec<u64> {
+priv fn label_picks(p: Player, s: Shot) -> Vec<u64> {
     let pick: Vec<u64> = []
     for i in 0..s.n {
-        if !s.shows(i) { continue }
-        let want = if s.hover is .Some(hv) { s.lit[i] && i != hv } else { s.rad[i] > 5.5 }
+        if !s.seen[i] { continue }
+        let want = if s.hover is .Some(hv) { s.lit[i] && i != hv } else { s.rad[i] > 5.5 || is_seed(p, i) }
         if want { pick.push(i) }
     }
     pick.sort_by { a, b => by_f32(s.deg[b], s.deg[a]) }
@@ -454,7 +542,7 @@ priv fn label_picks(s: Shot) -> Vec<u64> {
 priv fn label_layer(mut v: ui.View<Msg>, p: Player, s: Shot, w: f32, h: f32) {
     v.stack("labels", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         let used: Vec<(f32, f32, f32)> = []
-        for i in label_picks(s) {
+        for i in label_picks(p, s) {
             let at = screen(s, i, w, h)
             let y = at.y + s.rad[i] + 4.0
             if at.x < -80.0 || at.x > w + 80.0 || y < 0.0 || y > h - BAR_H { continue }
@@ -522,6 +610,55 @@ priv fn track(mut v: ui.View<Msg>, p: Player, tw: f32) {
     v.on_drag { ev => .Some(Msg.Seek(ev.ratio_x())) }
 }
 
+priv fn color_key(mut v: ui.View<Msg>, p: Player, muted: ui.StyleId) {
+    v.col("key", ui.Box { w: .Hug, gap: 2.0, align: .End }) { mut v =>
+        for i in 0..p.clip.key.len() {
+            let e = p.clip.key[i]
+            if e.rgb == TAG && !p.tags { continue }
+            v.row("k$i", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("name", e.label, muted)
+                v.rect("dot", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(rgb_color(e.rgb, 1.0)) }) })
+            }
+        }
+    }
+}
+
+/// Share of the finished graph's visible links that join two regions, in percent. The lower it is,
+/// the better the regions match how the notes are linked.
+pub fn crossing(p: Player, cells: Cells) -> u64 {
+    let all: u64 = 0
+    let out: u64 = 0
+    for e in p.clip.meta.edges {
+        if !p.tags && (p.clip.meta.nodes[e.a].kind == 1 || p.clip.meta.nodes[e.b].kind == 1) { continue }
+        all += 1
+        if cells.of[e.a] != cells.of[e.b] { out += 1 }
+    }
+    if all == 0 { 0 } else { (out * 100 + all / 2) / all }
+}
+
+/// The regions, which replace the colour key while they are on. Clicking one shows it alone.
+priv fn region_list(mut v: ui.View<Msg>, p: Player, cells: Cells) {
+    let size: Vec<u64> = Vec.filled(cells.seeds.len(), 0)
+    for i in 0..cells.of.len() {
+        if p.tags || p.clip.meta.nodes[i].kind != 1 { size[cells.of[i]] += 1 }
+    }
+    let font = ui.Font.sized(14.0, ui.FACE_REGULAR)
+    let small = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(dim()) })
+    v.col("cells", ui.Box { w: .Hug, gap: 2.0, align: .End }) { mut v =>
+        for r in 0..cells.seeds.len() {
+            let on = if p.pick is .Some(k) { k == r } else { true }
+            let text = v.style(ui.Style { font, color: .Some(if on { ink() } else { dim().with_alpha(0.6) }) })
+            v.row("r$r", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.on_click(Msg.Pick(r))
+                v.text("name", "${p.clip.meta.nodes[cells.seeds[r]].label}  ${size[r]}", text)
+                v.rect("dot", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(rgb_color(REGION_RGB[r], if on { 1.0 } else { 0.35 })) }) })
+            }
+        }
+        v.text("crossing", "${crossing(p, cells)}% of links cross regions", small)
+        v.text("hint", if p.pick is .Some { "click it again to show all" } else { "click one to see it alone" }, small)
+    }
+}
+
 priv fn hud(mut v: ui.View<Msg>, p: Player, s: Shot, w: f32) {
     let (date, stats) = caption(p, s)
     let title = v.style(ui.Style { font: ui.Font.sized(34.0, ui.FACE_SEMIBOLD), color: .Some(ink()) })
@@ -531,17 +668,14 @@ priv fn hud(mut v: ui.View<Msg>, p: Player, s: Shot, w: f32) {
             v.col("now", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
                 v.text("date", date, title)
                 v.text("stats", stats, muted)
-            }
-            v.space()
-            v.col("key", ui.Box { w: .Hug, gap: 2.0, align: .End }) { mut v =>
-                for i in 0..p.clip.key.len() {
-                    let e = p.clip.key[i]
-                    v.row("k$i", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                        v.text("name", e.label, muted)
-                        v.rect("dot", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(rgb_color(e.rgb, 1.0)) }) })
-                    }
+                v.row("filters", ui.Box { w: .Hug, gap: 12.0, align: .Center, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                    ui.kit.button(mut v, "tags", if p.tags { "Hide tags" } else { "Show tags" }, ui.kit.ButtonStyle {}, .Dark, Msg.Tags)
+                    v.text("regions-label", "Regions", muted)
+                    ui.kit.segments(mut v, "regions", REGION_LABELS, p.regions, 190.0, .Dark) { i => Msg.Regions(i) }
                 }
             }
+            v.space()
+            if p.cells is .Some(cells) { region_list(mut v, p, cells) } else { color_key(mut v, p, muted) }
         }
         v.space()
         v.row("bar", ui.Box { gap: 12.0, align: .Center }) { mut v =>
@@ -586,6 +720,8 @@ pub fn draw_player(p: Player, mut v: ui.View<Msg>) {
     v.key(.Space, ui.Mods {}, Msg.Toggle)
     let fit_key: u32 = 'f'
     v.key(.Char { ch: fit_key }, ui.Mods {}, Msg.Fit)
+    let tag_key: u32 = 't'
+    v.key(.Char { ch: tag_key }, ui.Mods {}, Msg.Tags)
     let spin_key: u32 = 'r'
     v.key(.Char { ch: spin_key }, ui.Mods {}, Msg.Spin)
     v.key(.Right, ui.Mods {}, Msg.Step(0.01))
@@ -647,6 +783,24 @@ pub fn on_player(mut p: Player, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             p.spin = !p.spin
             p.last_ns = std.perf.now_ns()
             p.schedule(mut cmds)
+        }
+        .Tags => {
+            p.tags = !p.tags
+            p.refresh()
+        }
+        .Regions(i) => {
+            p.regions = std.num.min(i, REGION_COUNTS.len() - 1)
+            let k = REGION_COUNTS[p.regions]
+            let cells = divide(p.clip, k)
+            p.cells = if k == 0 || cells.seeds.is_empty() { .None } else { .Some(move cells) }
+            if p.pick is .Some { p.auto = true }
+            p.pick = .None
+            p.refresh()
+        }
+        .Pick(r) => {
+            p.pick = if p.pick == Option<u64>.Some(r) { .None } else { .Some(r) }
+            p.auto = true
+            p.refresh()
         }
         .Zoom { x, y, w, h, dy } => {
             p.mouse = .Some((x, y))
