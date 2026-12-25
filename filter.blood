@@ -3,6 +3,8 @@ namespace vaultgraph
 @derive(Copy, Eq)
 pub enum Field {
     Path
+    /// The path starts with this. Not something a search can say; see `folder_groups`.
+    Folder
     File
     Tag
 }
@@ -71,6 +73,7 @@ pub fn note_passes(terms: Vec<Term>, path: str, tags: Vec<str>) -> bool {
     for t in terms {
         let hit = match t.field {
             .Path => low.contains(t.text)
+            .Folder => low.starts_with(t.text)
             .File => leaf(low).contains(t.text)
             .Tag => tags.any({ tag => tag_matches(tag, t.text) })
         }

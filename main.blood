@@ -23,11 +23,13 @@ pub fn vault_settings(vault: str) -> Settings needs { std.sys.Fs } fails { std.j
     parse_settings(read_or(std.path.join(config, "graph.json"), "{}"), read_or(std.path.join(config, "app.json"), "{}"))?
 }
 
-priv fn bake_command(vault: str, out: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+priv fn bake_command(vault: str, out: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
     let t0 = std.perf.now_ns()
     let s = vault_settings(vault)?
     for w in s.unsupported { std.sys.Stdio.eprintln("ignoring graph search term: $w") }
-    let g = build(read_vault(vault)?, s)
+    let v = read_vault(vault)?
+    if s.groups.is_empty() { s.groups = folder_groups(v, s) }
+    let g = build(v, s)
     let read_ms = ms_since(t0)
     let t1 = std.perf.now_ns()
     let b = bake(g, s, GROW_FRAMES, REST_FRAMES)
@@ -38,13 +40,13 @@ priv fn bake_command(vault: str, out: str) needs { std.sys.Fs, std.sys.Stdio, st
     std.sys.Stdio.write_out("${g.nodes.len()} nodes, ${g.edges.len()} links\nread and linked in $read_ms ms, laid out ${b.meta.counts.len()} frames in $bake_ms ms\nwrote $out ($size KiB)\n")?
 }
 
-priv fn show(move d: Desk) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
+priv fn show(move d: Desk) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
     let code = run_desk(move d)
     if code == 2 { std.sys.Stdio.eprintln("vaultgraph: could not open a window") }
     code
 }
 
-priv fn view_command(file: str, at: Option<f32>, deep: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } fails { std.sys.IoError, std.Malformed, bind.TooLarge } {
+priv fn view_command(file: str, at: Option<f32>, deep: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } fails { std.sys.IoError, std.Malformed, bind.TooLarge } {
     let b = decode(std.sys.Fs.read(file)?)?
     let t = std.perf.now_ns()
     let clip = if deep { Clip.deepened(move b) } else { Clip.from(move b) }
@@ -77,7 +79,7 @@ pub fn app_args(all: Vec<str>) -> Vec<str> {
     out
 }
 
-priv fn run(args: Vec<str>, home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
+priv fn run(args: Vec<str>, home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
     if args.is_empty() { return show(Desk { home: home.clone(), ask: .Some(.ListVaults) }) }
     if args.len() == 2 && args[0] == "open" {
         let d = Desk { home: home.clone() }
@@ -125,7 +127,7 @@ priv fn run(args: Vec<str>, home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, 
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? ""
     provide { std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Live } { run(app_args(std.os.args()), home) }
 }

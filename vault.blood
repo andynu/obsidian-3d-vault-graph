@@ -71,7 +71,13 @@ pub fn note_time(path: str, created: Option<i64>, mtime: i64) -> i64 {
     std.num.min(t, date_in(leaf(path)) ?? t)
 }
 
-pub fn read_vault(root: str) -> Vault needs { std.sys.Fs } fails { std.sys.IoError } {
+/// What a clock on the wall said at Unix time `unix`, as if it were UTC. Dates in file names say
+/// nothing about zones, so everything is kept this way and no date shifts by a day in the evening.
+priv fn wall_clock(unix: i64) -> i64 needs { std.sys.Clock } {
+    unix + (std.sys.Clock.zone_offset(std.time.Timestamp { ns: unix * 1_000_000_000 }) ?? 0)
+}
+
+pub fn read_vault(root: str) -> Vault needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let files: Vec<str> = []
     walk(root, "", mut files)?
     let notes: Vec<Note> = []
@@ -86,7 +92,7 @@ pub fn read_vault(root: str) -> Vault needs { std.sys.Fs } fails { std.sys.IoErr
         data.clear()
         std.sys.Fs.read_into(full, mut data)?
         let refs = scan(data.view_of())
-        let mtime = std.sys.Fs.stat(full)?.modified.ns / 1_000_000_000
+        let mtime = wall_clock(std.sys.Fs.stat(full)?.modified.ns / 1_000_000_000)
         let time = note_time(f, refs.created, mtime)
         notes.push(Note { path: f.clone(), time, refs })
     }
@@ -126,6 +132,91 @@ priv fn resolve(link: str, notes: Vec<Note>, names: Map<str, Vec<u64>>) -> Optio
     best
 }
 
+/// Whether the vault's own graph view would show this note.
+priv fn listed(s: Settings, n: Note) -> bool {
+    !s.ignored.any({ p => n.path.starts_with(p) }) && note_passes(s.search, n.path, n.refs.tags)
+}
+
+/// One folder that notes may be coloured by: its path with a `/` at the end, or empty for the vault.
+priv struct Folder {
+    prefix: str
+    n: u64
+}
+
+/// The folders directly inside `prefix`, with the notes anywhere below each.
+priv fn folders_in(v: Vault, s: Settings, prefix: str) -> Vec<Folder> {
+    let out: Vec<Folder> = []
+    let at: Map<str, u64> = Map.new()
+    for n in v.notes {
+        if !n.path.starts_with(prefix) || !listed(s, n) { continue }
+        let rest: str = n.path[prefix.len()..].clone()
+        if !rest.contains("/") { continue }
+        let cut = rest.find("/") ?? 0
+        let name: str = n.path[..prefix.len() + cut + 1].clone()
+        let i = at.lookup(name) ?? out.len()
+        if i == out.len() {
+            at.insert(name.clone(), i)
+            out.push(Folder { prefix: name, n: 0 })
+        }
+        out[i].n += 1
+    }
+    out
+}
+
+/// Colours for `folder_groups`, away from the purple of tags and the grey of unwritten notes.
+const FOLDER_RGB: [u64; 7] = [0x5B9DFF, 0xFF9F43, 0x4CD187, 0xFF6B81, 0xF5D547, 0x3FD0D4, 0xF283D0]
+
+/// 0 for a folder that was not split, and more the nearer a split one is to the top.
+priv fn split_depth(g: Group, opened: Vec<str>) -> u64 {
+    for i in 0..opened.len() {
+        // `opened` goes from the outermost folder inwards.
+        if std.text.lower(opened[i]) == g.terms[0].text { return opened.len() - i }
+    }
+    0
+}
+
+/// Colour groups for a vault that sets none in Obsidian: its biggest folders, however it is
+/// organised. A folder with most of the notes would leave everything one colour, so it gives way
+/// to the folders inside it.
+pub fn folder_groups(v: Vault, s: Settings) -> Vec<Group> {
+    let total: u64 = 0
+    for n in v.notes {
+        if listed(s, n) { total += 1 }
+    }
+    let found = folders_in(v, s, "")
+    let opened: Vec<str> = []
+    loop {
+        let big = found.len()
+        for i in 0..found.len() {
+            if found[i].n * 2 > total { big = i }
+        }
+        if big == found.len() || opened.any({ p => p == found[big].prefix }) { break }
+        let inner = folders_in(v, s, found[big].prefix)
+        if inner.is_empty() { break }
+        opened.push(found[big].prefix.clone())
+        // The folder itself stays, last, for the notes directly in it.
+        let inside: u64 = 0
+        for f in inner { inside += f.n }
+        let (whole, its) = (found[big].prefix.clone(), found[big].n)
+        found[big].n = 0
+        for f in inner { found.push(Folder { prefix: f.prefix.clone(), n: f.n }) }
+        if its > inside { found.push(Folder { prefix: whole, n: its - inside }) }
+        found.retain({ f => f.n > 0 })
+    }
+    found.sort_by { a, b => b.n.cmp(a.n) }
+    if found.len() > FOLDER_RGB.len() { found.truncate(FOLDER_RGB.len()) }
+    if found.len() < 2 { return [] }
+    let out: Vec<Group> = []
+    for i in 0..found.len() {
+        let p = found[i].prefix
+        out.push(Group { label: leaf(p[..p.len() - 1]), color: FOLDER_RGB[i], terms: [Term { field: .Folder, text: std.text.lower(p), neg: false }] })
+    }
+    // The first group that matches wins, so a folder that was split goes after the ones inside it,
+    // inner ones first. The sort is stable, so the rest stay biggest first.
+    out.sort_by { a, b => split_depth(a, opened).cmp(split_depth(b, opened)) }
+    out
+}
+
 priv fn group_of(s: Settings, n: Note) -> i64 {
     for i in 0..s.groups.len() {
         if note_passes(s.groups[i].terms, n.path, n.refs.tags) { return i.to_i64() }
@@ -147,8 +238,7 @@ pub fn build(v: Vault, s: Settings) -> Graph {
     let order: Vec<u64> = []
     for i in 0..v.notes.len() {
         let n: view Note = v.notes[i]
-        if s.ignored.any({ p => n.path.starts_with(p) }) { continue }
-        if note_passes(s.search, n.path, n.refs.tags) { order.push(i) }
+        if listed(s, n) { order.push(i) }
     }
     order.sort_by { a, b =>
         let c = v.notes[a].time.cmp(v.notes[b].time)

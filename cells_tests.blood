@@ -83,13 +83,13 @@ test "picking a region shows only it, and picking it again or turning regions of
     }
 }
 
-/// Presses and releases on a grid over the top of the window until `done`. Returns whether it was.
-priv fn click_until(mut p: Player, x0: f32, x1: f32, done: |Player| -> bool) -> bool {
+/// Presses and releases on a grid over part of the window until `done`. Returns whether it was.
+priv fn click_until(mut p: Player, x0: f32, x1: f32, y0: f32, y1: f32, done: |Player| -> bool) -> bool {
     let w = ui.Scene.open<Msg>(64, 1200.0, 800.0)
     let sh = ui.Window.headless(ui.tokens.Theme.Dark)
     let _ = w.step(p, mut sh, ui.OutlineText {})
-    let y: f32 = 20.0
-    while y < 260.0 {
+    let y = y0
+    while y < y1 {
         let x = x0
         while x < x1 {
             w.input(mut p, .Down { x, y })
@@ -102,18 +102,77 @@ priv fn click_until(mut p: Player, x0: f32, x1: f32, done: |Player| -> bool) -> 
     false
 }
 
-test "the filters and the region list take real clicks without grabbing the graph" {
+test "the panels and the region names take real clicks without grabbing the graph" {
     provide { std.tasks.PoolTasks } {
         let p = deep_player()
         p.t = 1.0
         p.playing = false
         p.spin = false
-        assert click_until(mut p, 24.0, 130.0, { q => !q.tags })
+        assert click_until(mut p, 940.0, 1190.0, 20.0, 60.0, { q => q.menu == Option<Menu>.Some(.View) })
+        assert click_until(mut p, 950.0, 1160.0, 80.0, 420.0, { q => q.cells is .Some })
+        assert click_until(mut p, 950.0, 1160.0, 80.0, 420.0, { q => !q.tags })
+        assert !p.dragging && p.menu == Option<Menu>.Some(.View)
+        send(mut p, Msg.CloseMenu)
+        assert click_until(mut p, 1100.0, 1190.0, 70.0, 260.0, { q => q.pick is .Some })
         assert !p.dragging
-        assert click_until(mut p, 200.0, 460.0, { q => q.cells is .Some })
-        assert click_until(mut p, 1100.0, 1190.0, { q => q.pick is .Some })
-        assert !p.dragging
+        assert click_until(mut p, 20.0, 60.0, 730.0, 795.0, { q => q.playing })
     }
+}
+
+test "a press on the graph closes the open panel" {
+    provide { std.tasks.PoolTasks } {
+        let p = deep_player()
+        send(mut p, Msg.Open(.Share))
+        assert p.menu == Option<Menu>.Some(.Share)
+        send(mut p, Msg.Open(.View))
+        assert p.menu == Option<Menu>.Some(.View)
+        send(mut p, Msg.Grab { x: 400.0, y: 300.0, w: 800.0, h: 600.0, pan: false })
+        assert p.menu is .None && p.dragging
+    }
+}
+
+test "the controls leave during playback, and any movement or an open panel brings them back" {
+    provide { std.tasks.PoolTasks } {
+        let p = deep_player()
+        p.playing = true
+        p.still = IDLE_AFTER
+        p.last_ns = 1
+        send(mut p, Msg.Tick)
+        assert p.idle
+        send(mut p, Msg.Point { x: 5.0, y: 5.0 })
+        assert !p.idle && p.still == 0.0
+        p.still = IDLE_AFTER
+        send(mut p, Msg.Open(.View))
+        p.still = IDLE_AFTER
+        send(mut p, Msg.Tick)
+        assert !p.idle
+        send(mut p, Msg.CloseMenu)
+        p.playing = false
+        p.still = IDLE_AFTER
+        send(mut p, Msg.Tick)
+        assert !p.idle
+    }
+}
+
+test "a message goes away by itself, even when nothing else moves" {
+    provide { std.tasks.PoolTasks } {
+        let p = deep_player()
+        p.playing = false
+        p.spin = false
+        p.say("Saved x.png")
+        let cmds = ui.Cmds.new<Msg>()
+        on_player(mut p, Msg.Tick, mut cmds)
+        assert p.ticking
+        p.notice_age = NOTICE_FOR
+        p.last_ns = 1
+        on_player(mut p, Msg.Tick, mut cmds)
+        assert p.notice == "" && !p.ticking
+    }
+}
+
+test "long names are shortened by characters, not bytes" {
+    assert shortened("short", 10) == "short"
+    assert shortened("éééééé", 4) == "ééé..."
 }
 
 test "a node with no chain of links to a hub has no region, and is hidden when one is picked" {

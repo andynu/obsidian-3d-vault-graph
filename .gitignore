@@ -3,3 +3,4 @@
 /vaultgraph
 *.vgraph
 /*.app/
+.DS_Store

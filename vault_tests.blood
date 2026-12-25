@@ -16,7 +16,7 @@ priv fn edge_names(g: Graph) -> str {
     std.text.join(out, " ")
 }
 
-priv fn sample(s: Settings) -> Graph needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn sample(s: Settings) -> Graph needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("v/proj")?
     std.sys.Fs.make_dir_all("v/archive")?
     std.sys.Fs.make_dir_all("v/skip")?
@@ -65,4 +65,62 @@ test "unsupported search terms are reported" {
     let t = parse_terms("-path:a hello", mut bad)
     assert t.len() == 1 && t[0].neg
     assert std.text.join(bad, ",") == "hello"
+}
+
+priv fn vault_of(paths: [str]) -> Vault {
+    let notes: Vec<Note> = []
+    for p in paths { notes.push(Note { path: p.clone(), time: 0, refs: scan("") }) }
+    Vault { notes, attachments: Map.new() }
+}
+
+/// The colour group each path gets, by name.
+priv fn colours(paths: [str]) -> str {
+    let v = vault_of(paths)
+    let s = Settings.plain()
+    s.groups = folder_groups(v, s)
+    let out: Vec<str> = []
+    for n in v.notes {
+        let g = group_of(s, n)
+        out.push(if g < 0 { "-" } else { s.groups[g.to_u64()].label.clone() })
+    }
+    std.text.join(out, " ")
+}
+
+test "a vault without colour groups is coloured by its folders" {
+    let v: [str; 5] = ["Recipes/a.md", "Recipes/b.md", "Trips/c.md", "Trips/recipes/d.md", "loose.md"]
+    assert colours(v) == "Recipes Recipes Trips Trips -"
+}
+
+test "a folder that holds most notes is split by the folders in it" {
+    let v: [str; 6] = ["all/x/a.md", "all/x/b.md", "all/y/c.md", "all/y/d.md", "all/e.md", "z/f.md"]
+    assert colours(v) == "x x y y all z"
+}
+
+test "folders are named biggest first, with a split one last" {
+    let paths: [str; 7] = ["all/y/c.md", "all/x/a.md", "all/x/b.md", "all/e.md", "z/1.md", "all/x/d.md", "all/x/f.md"]
+    let groups = folder_groups(vault_of(paths), Settings.plain())
+    assert groups[0].label == "x"
+    assert groups[groups.len() - 1].label == "all"
+}
+
+test "one flat folder, or none, sets no groups" {
+    let one: [str; 3] = ["n/a.md", "n/b.md", "n/c.md"]
+    assert colours(one) == "- - -"
+    let none: [str; 2] = ["a.md", "b.md"]
+    assert colours(none) == "- -"
+}
+
+/// A clock five hours behind UTC.
+priv layer Behind: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { -18000 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+test "an evening edit keeps its own day" {
+    provide { Behind } {
+        // 01:30 UTC on December 25 is still the 24th five hours west.
+        assert long_date(wall_clock(1798162200)) == "December 24, 2026"
+    }
 }

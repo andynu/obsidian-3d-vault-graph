@@ -101,7 +101,7 @@ priv fn Desk.show(mut d: Desk, move p: Player) {
         p.playing = old.playing
         p.speed = old.speed
         p.tags = old.tags
-        p.notice = old.notice.clone()
+        p.filter_note = old.filter_note.clone()
         p.names = old.names
         p.split(old.regions)
     }
@@ -173,7 +173,7 @@ priv fn Desk.turn(mut d: Desk, deep: bool, mut cmds: ui.Cmds<Msg>) {
 }
 
 /// Reads what the job names. Returns the graph to lay out and what to tell the user about it.
-priv fn read_source(path: str, saved: bool, tags: bool, unwritten: bool) -> (Meta, str) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed, bind.TooLarge } {
+priv fn read_source(path: str, saved: bool, tags: bool, unwritten: bool) -> (Meta, str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, std.Malformed, bind.TooLarge } {
     if saved {
         let b = decode(std.sys.Fs.read(path)?)?
         return (move b.meta, "")
@@ -181,15 +181,17 @@ priv fn read_source(path: str, saved: bool, tags: bool, unwritten: bool) -> (Met
     let s = vault_settings(path)?
     s.show_tags = tags
     s.show_unresolved = unwritten
-    let g = build(read_vault(path)?, s)
-    let notice: str = if s.unsupported.is_empty() { "" } else { "Not applied from this vault's graph filter: ${std.text.join(s.unsupported, "  ")}" }
+    let v = read_vault(path)?
+    if s.groups.is_empty() { s.groups = folder_groups(v, s) }
+    let g = build(v, s)
+    let notice: str = if s.unsupported.is_empty() { "" } else { "Filter not applied: ${std.text.join(s.unsupported, "  ")}" }
     (meta_of(g, s, GROW_FRAMES, REST_FRAMES), notice)
 }
 
 /// Puts a line under the player's controls.
 priv fn Desk.note(mut d: Desk, text: str) {
     let .Some(p) = move d.player else { d.player = .None; return }
-    p.notice = text.clone()
+    p.say(text)
     d.player = .Some(move p)
 }
 
@@ -260,7 +262,7 @@ priv fn Desk.answer(mut d: Desk, ask: Ask) needs { std.sys.Fs, ui.desktop.Host }
 }
 
 /// Does what is due: answers a question, reads a folder, or simulates for one slice.
-pub fn Desk.work(mut d: Desk) needs { std.sys.Fs, std.tasks.Tasks, ui.desktop.Host } {
+pub fn Desk.work(mut d: Desk) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, ui.desktop.Host } {
     if !d.due { return }
     d.due = false
     if d.ask is .Some(a) {
@@ -307,6 +309,7 @@ pub fn Desk.work(mut d: Desk) needs { std.sys.Fs, std.tasks.Tasks, ui.desktop.Ho
     let f = move g.out
     meta.counts = move f.counts
     let p = Player.new(Clip.ready(move meta, move f.pos, job.deep))
+    p.filter_note = job.notice.clone()
     p.notice = job.notice.clone()
     if d.player is .None { d.title = job.name.clone() }
     d.show(move p)
@@ -315,10 +318,9 @@ pub fn Desk.work(mut d: Desk) needs { std.sys.Fs, std.tasks.Tasks, ui.desktop.Ho
 /// A checkbox in the app's own accent: the kit's is red, which reads as an error here.
 priv fn check(mut v: ui.View<Msg>, key: str, label: str, on: bool, msg: Msg) {
     let text = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(if on { ink() } else { dim() }) })
-    let box = v.style(ui.Style { bg: .Some(if on { accent() } else { line_ink() }), corners: .Rounded, radius: 4.0 })
     v.row(key, ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
         v.on_click(msg)
-        v.rect("box", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: box })
+        tick_box(mut v, on)
         v.text("label", label, text)
     }
 }
@@ -404,7 +406,7 @@ impl ui.App<Msg> for Desk {
 }
 
 /// Opens the window and runs it until it closes. Returns 2 if no window could be opened.
-pub fn run_desk(move d: Desk) -> u8 needs { ui.WindowHost, std.sys.Fs, std.tasks.Tasks, ui.desktop.Host } {
+pub fn run_desk(move d: Desk) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, ui.desktop.Host } {
     let sh = ui.Window.open(1280.0, 820.0, "Vault graph", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
     if !sh.is_open() { return 2 }
     defer sh.close()

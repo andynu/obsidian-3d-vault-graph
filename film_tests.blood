@@ -66,7 +66,7 @@ test "a growth runs from the first note to the last, and a picture is the moment
 }
 
 test "the save panel starts an export, and cancelling either changes nothing" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
         let d = Desk { player: .Some(deep_player()), title: "notes" }
         let _ = turn(mut d, Msg.Export(.Turn))
         let _ = turn(mut d, Msg.Work)

@@ -88,7 +88,7 @@ pub fn draw_poster(p: Player, mut v: ui.View<Msg>) {
         if p.names { label_layer(mut v, p, s, vp.w, vp.h) }
         v.col("caption", ui.Box { h: .Fill, gap: 4.0, pad: ui.Insets { left: big, top: big * 0.8, right: big, bottom: big, specified: true } }) { mut v =>
             v.text("date", date, title)
-            v.text("stats", stats, muted)
+            for i in 0..stats.len() { v.text("stat$i", stats[i], muted) }
             // A region is called after a note, so its name follows the same choice as the labels.
             if p.names && p.pick is .Some(r) && p.cells is .Some(c) { v.text("region", p.clip.meta.nodes[c.seeds[r]].label, muted) }
         }

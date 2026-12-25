@@ -13,10 +13,16 @@ namespace vaultgraph
 
 /// Seconds the growth takes at 1x.
 const SECONDS: f32 = 30.0
-const SPEEDS: [f32; 6] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0]
-const SPEED_LABELS: [str; 6] = ["0.25x", "0.5x", "1x", "2x", "4x", "8x"]
+const SPEEDS: [f32; 5] = [0.5, 1.0, 2.0, 4.0, 8.0]
+const SPEED_LABELS: [str; 5] = ["0.5x", "1x", "2x", "4x", "8x"]
 /// Height kept clear for the control bar when framing the graph.
-const BAR_H: f32 = 90.0
+const BAR_H: f32 = 72.0
+/// Width of the panels. The graph is round, so a wide window has this much room beside it.
+const PANEL_W: f32 = 248.0
+/// Seconds of playback without the pointer moving before the controls get out of the way.
+const IDLE_AFTER: f32 = 2.5
+/// Seconds a message stays up.
+const NOTICE_FOR: f32 = 6.0
 const TICK_MS: i64 = 16
 /// Radians per second the 3D view turns by itself.
 const SPIN: f32 = 0.15
@@ -141,6 +147,8 @@ pub fn Clip.ready(move m: Meta, move pos: Vec<f32>, deep: bool) -> Clip {
         let name = if g.label.starts_with("path:") { g.label[5..g.label.len()].clone() } else { g.label.clone() }
         key.push(KeyEntry { label: if name.is_empty() { "other notes" } else { name }, rgb: g.color.to_u32() })
     }
+    // With groups that don't cover every note, the rest needs naming too.
+    if m.nodes.any({ n => n.kind == 0 && n.group < 0 }) { key.push(KeyEntry { label: if key.is_empty() { "notes" } else { "other notes" }, rgb: PLAIN }) }
     key.push(KeyEntry { label: "tags", rgb: TAG })
     key.push(KeyEntry { label: "not written yet", rgb: GONE })
     Clip { meta: move m, deep, pos, start, reach, rgb, notes, key }
@@ -163,6 +171,12 @@ pub struct Cam {
     pub k: f32
 }
 
+@derive(Copy, Eq)
+pub enum Menu {
+    View
+    Share
+}
+
 @derive(Copy)
 pub enum Msg {
     Tick
@@ -173,6 +187,9 @@ pub enum Msg {
     Fit
     Spin
     Tags
+    /// Opens a panel, or closes it if it is the one open.
+    Open(Menu)
+    CloseMenu
     /// Split into `REGION_COUNTS[i]` regions.
     Regions(u64)
     /// Show one region alone, or everything again if it already is.
@@ -202,7 +219,12 @@ pub struct Player {
     /// Playback position, 0 at the first frame and 1 at the last.
     pub t: f32 = 0.0
     pub playing: bool = true
-    pub speed: u64 = 2
+    pub speed: u64 = 1
+    pub menu: Option<Menu> = .None
+    /// Nobody has touched the pointer for a while during playback, so only the graph shows.
+    pub idle: bool = false
+    /// Seconds since the pointer last moved.
+    priv still: f32 = 0.0
     pub cam: Cam = Cam { x: 0.0, y: 0.0, k: 1.0 }
     /// The 3D view's camera; `cam` is the flat one's.
     pub orbit: Orbit = Orbit {}
@@ -222,8 +244,11 @@ pub struct Player {
     pub pick: Option<u64> = .None
     /// Which nodes the toggles leave visible. `refresh` keeps it in step with them.
     pub shown: Vec<bool>
-    /// Something to tell the user about this graph, or empty.
+    /// Something to say for a few seconds, or empty.
     pub notice: str = ""
+    priv notice_age: f32 = 0.0
+    /// What of the vault's own graph filter was left out, or empty.
+    pub filter_note: str = ""
     /// Exports show note names. Off at first: a picture to share shouldn't give them away unasked.
     pub names: bool = false
     /// The camera's path while one region is shown alone; otherwise empty.
@@ -232,9 +257,6 @@ pub struct Player {
     pub dragging: bool = false
     pub ticking: bool = false
     pub last_ns: u64 = 0
-    pub fps: u64 = 0
-    priv fps_ticks: u64 = 0
-    priv fps_since: u64 = 0
 }
 
 pub fn Player.new(move clip: Clip) -> Player {
@@ -537,8 +559,8 @@ pub fn long_date(unix: i64) -> str {
     "${std.time.month_long(d.month)} ${d.day.to_u64()}, ${d.year}"
 }
 
-/// The date of the newest note alive, and the counts line.
-pub fn caption(p: Player, s: Shot) -> (str, str) {
+/// The date of the newest note alive, and the counts in two short lines.
+pub fn caption(p: Player, s: Shot) -> (str, Vec<str>) {
     let c = p.clip
     let lo: u64 = 0
     let hi = c.notes.len()
@@ -551,8 +573,8 @@ pub fn caption(p: Player, s: Shot) -> (str, str) {
     for i in 0..s.n {
         if p.shown[i] { kinds[c.meta.nodes[i].kind] += 1 }
     }
-    let tags: str = if p.tags { "${grouped(kinds[1])} tags, " } else { "" }
-    (date, "${grouped(kinds[0])} notes, ${grouped(s.links)} links, $tags${grouped(kinds[2])} unwritten notes")
+    let more: str = if p.tags { "${grouped(kinds[1])} tags, ${grouped(kinds[2])} unwritten" } else { "${grouped(kinds[2])} unwritten" }
+    (date, ["${grouped(kinds[0])} notes, ${grouped(s.links)} links", more])
 }
 
 priv fn is_seed(p: Player, i: u64) -> bool { if p.cells is .Some(c) { c.of[i] != NO_REGION && c.seeds[c.of[i]] == i } else { false } }
@@ -603,58 +625,34 @@ priv fn label_layer(mut v: ui.View<Msg>, p: Player, s: Shot, w: f32, h: f32) {
     }
 }
 
-/// Year labels and month ticks under the timeline, from the notes' own dates.
+/// The timeline: one line, with the years under it.
 priv fn track(mut v: ui.View<Msg>, p: Player, tw: f32) {
     let c = p.clip
     let span = c.meta.grow.to_f32() / c.frames().to_f32()
-    v.stack("track", ui.Box { w: .Fixed(tw), h: .Fixed(44.0) }) { mut v =>
+    v.stack("track", ui.Box { w: .Fixed(tw), h: .Fixed(40.0) }) { mut v =>
         let year: i32 = 0
-        let month: u64 = 0
         let free: f32 = -99.0
-        let ticks: Vec<(f32, bool)> = []
         for k in c.notes {
             let n = c.meta.nodes[k]
             let days = if n.time >= 0 { n.time / 86400 } else { (n.time - 86399) / 86400 }
             let d = std.time.civil_from_days(days)
-            let m = d.month.to_u64()
-            if d.year == year && m == month { continue }
+            if d.year == year { continue }
+            year = d.year
             let at = n.birth.to_f32() / c.meta.total.to_f32() * span * tw
-            let new_year = d.year != year
-            ticks.push((at, new_year))
-            if new_year && at > free {
-                let _ = v.paint_text("${d.year}", ui.PaintText { at: ui.Rect.new(at + 4.0, 4.0, 60.0, 14.0), color: dim(), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+            if at > free && at < tw - 30.0 {
+                let _ = v.paint_text("${d.year}", ui.PaintText { at: ui.Rect.new(at, 23.0, 60.0, 16.0), color: dim(), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
                 free = at + 40.0
             }
-            year = d.year
-            month = m
         }
         let t = p.t
-        v.canvas("ticks", ui.Size { w: tw, h: 44.0 }) { mut cx, _ =>
-            let flat = ui.canvas.StrokeStyle { width: 4.0, ink: line_ink(), caps: ui.CAP_ROUND }
-            cx.line(ui.canvas.Pt.new(2.0, 30.0), ui.canvas.Pt.new(tw - 2.0, 30.0), flat)
-            for (at, major) in ticks {
-                let top: f32 = if major { 16.0 } else { 22.0 }
-                cx.line(ui.canvas.Pt.new(at, top), ui.canvas.Pt.new(at, 28.0), ui.canvas.StrokeStyle { width: 1.0, ink: if major { dim() } else { ui.Color.srgb(72, 78, 92, 1.0) } })
-            }
+        v.canvas("line", ui.Size { w: tw, h: 40.0 }) { mut cx, _ =>
             let x = std.f32.clamp(tw * t, 6.0, tw - 6.0)
-            cx.line(ui.canvas.Pt.new(2.0, 30.0), ui.canvas.Pt.new(std.f32.max(2.0, tw * t), 30.0), ui.canvas.StrokeStyle { width: 4.0, ink: accent(), caps: ui.CAP_ROUND })
-            cx.arc(ui.canvas.Pt.new(x, 30.0), 3.0, 0.0, TAU, ui.canvas.StrokeStyle { width: 6.0, ink: accent() })
+            cx.line(ui.canvas.Pt.new(2.0, 13.0), ui.canvas.Pt.new(tw - 2.0, 13.0), ui.canvas.StrokeStyle { width: 3.0, ink: line_ink(), caps: ui.CAP_ROUND })
+            cx.line(ui.canvas.Pt.new(2.0, 13.0), ui.canvas.Pt.new(x, 13.0), ui.canvas.StrokeStyle { width: 3.0, ink: accent(), caps: ui.CAP_ROUND })
+            cx.arc(ui.canvas.Pt.new(x, 13.0), 3.0, 0.0, TAU, ui.canvas.StrokeStyle { width: 6.0, ink: accent() })
         }
     }
     v.on_drag { ev => .Some(Msg.Seek(ev.ratio_x())) }
-}
-
-priv fn color_key(mut v: ui.View<Msg>, p: Player, muted: ui.StyleId) {
-    v.col("key", ui.Box { w: .Hug, gap: 2.0, align: .End }) { mut v =>
-        for i in 0..p.clip.key.len() {
-            let e = p.clip.key[i]
-            if e.rgb == TAG && !p.tags { continue }
-            v.row("k$i", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                v.text("name", e.label, muted)
-                v.rect("dot", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(rgb_color(e.rgb, 1.0)) }) })
-            }
-        }
-    }
 }
 
 /// Share of the regions' visible links that join two of them, in percent. The lower it is,
@@ -671,68 +669,196 @@ pub fn crossing(p: Player, cells: Cells) -> u64 {
     if all == 0 { 0 } else { (out * 100 + all / 2) / all }
 }
 
-/// The regions, which replace the colour key while they are on. Clicking one shows it alone.
-priv fn region_list(mut v: ui.View<Msg>, p: Player, cells: Cells) {
-    let size: Vec<u64> = Vec.filled(cells.seeds.len(), 0)
-    let loose: u64 = 0
-    for i in 0..cells.of.len() {
-        if !p.tags && p.clip.meta.nodes[i].kind == 1 { continue }
-        if cells.of[i] == NO_REGION { loose += 1 } else { size[cells.of[i]] += 1 }
+priv fn panel_bg() -> ui.Color { ui.Color.srgb(28, 31, 39, 1.0) }
+priv fn raised() -> ui.Color { ui.Color.srgb(38, 42, 52, 1.0) }
+
+priv fn text_style(mut v: ui.View<Msg>, size: f32, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_REGULAR), color: .Some(color) })
+}
+
+/// At most `n` characters of `s`.
+pub fn shortened(s: str, n: u64) -> str {
+    let total: u64 = 0
+    for _ in s.chars() { total += 1 }
+    let out = ""
+    let k: u64 = 0
+    for c in s.chars() {
+        if k + 1 == n && total > n { return "$out..." }
+        out.push_char(c)
+        k += 1
     }
-    let font = ui.Font.sized(14.0, ui.FACE_REGULAR)
-    let small = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(dim()) })
-    v.col("cells", ui.Box { w: .Hug, gap: 2.0, align: .End }) { mut v =>
-        for r in 0..cells.seeds.len() {
-            let on = if p.pick is .Some(k) { k == r } else { true }
-            let text = v.style(ui.Style { font, color: .Some(if on { ink() } else { dim().with_alpha(0.6) }) })
-            v.row("r$r", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                v.on_click(Msg.Pick(r))
-                v.text("name", "${p.clip.meta.nodes[cells.seeds[r]].label}  ${size[r]}", text)
-                v.rect("dot", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(rgb_color(REGION_RGB[r], if on { 1.0 } else { 0.35 })) }) })
-            }
-        }
-        if loose > 0 { v.text("loose", "${grouped(loose)} not linked to any region", small) }
-        v.text("crossing", "${crossing(p, cells)}% of links cross regions", small)
-        v.text("hint", if p.pick is .Some { "click it again to show all" } else { "click one to see it alone" }, small)
+    out
+}
+
+/// A button that is only its symbol until it matters.
+priv fn symbol(mut v: ui.View<Msg>, key: str, name: str, size: f32, back: Option<ui.Color>, msg: Msg) {
+    v.col(key, ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: back, corners: .Capsule }) }) { mut v =>
+        v.on_click(msg)
+        v.icon("icon", name, ui.Size { w: size, h: size }, ui.IconSpec { tint: .Color(ink()) })
     }
 }
 
+priv fn menu_button(mut v: ui.View<Msg>, p: Player, key: str, icon: str, label: str, menu: Menu) {
+    let open = p.menu == Option<Menu>.Some(menu)
+    let text = text_style(mut v, 14.0, ink())
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(40.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0, specified: true }, style: v.style(ui.Style { bg: if open { .Some(raised()) } else { .None }, corners: .Rounded, radius: 10.0 }) }) { mut v =>
+        v.on_click(Msg.Open(menu))
+        v.icon("icon", icon, ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { tint: .Color(ink()) })
+        v.text("label", label, text)
+    }
+}
+
+/// The box of a checkbox.
+priv fn tick_box(mut v: ui.View<Msg>, on: bool) {
+    v.col("box", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(if on { accent() } else { line_ink() }), corners: .Rounded, radius: 4.0 }) }) { mut v =>
+        if on { v.icon("tick", "checkmark", ui.Size { w: 10.0, h: 10.0 }, ui.IconSpec { weight: 3u8, tint: .Color(bg()) }) }
+    }
+}
+
+/// A line in a panel with its checkbox at the far end.
+priv fn switch_row(mut v: ui.View<Msg>, key: str, label: str, on: bool, msg: Msg) {
+    let text = text_style(mut v, 14.0, ink())
+    v.row(key, ui.Box { h: .Fixed(36.0), align: .Center }) { mut v =>
+        v.on_click(msg)
+        v.text("label", label, text)
+        v.space()
+        tick_box(mut v, on)
+    }
+}
+
+priv fn view_panel(mut v: ui.View<Msg>, p: Player) {
+    let head = text_style(mut v, 13.0, dim())
+    let small = text_style(mut v, 12.0, dim())
+    let text = text_style(mut v, 14.0, ink())
+    v.text("layout", "Layout", head)
+    ui.kit.segments(mut v, "space", SPACE_LABELS, if p.clip.deep { 1 } else { 0 }, PANEL_W - 32.0, .Dark) { i => Msg.Deep(i == 1) }
+    v.text("regions-label", "Regions", head)
+    ui.kit.segments(mut v, "regions", REGION_LABELS, p.regions, PANEL_W - 32.0, .Dark) { i => Msg.Regions(i) }
+    if p.cells is .Some(cells) {
+        v.text("crossing", "${crossing(p, cells)}% of links cross regions", small)
+        let loose: u64 = 0
+        for i in 0..cells.of.len() {
+            if cells.of[i] == NO_REGION && (p.tags || p.clip.meta.nodes[i].kind != 1) { loose += 1 }
+        }
+        if loose > 0 { v.text("loose", "${grouped(loose)} not linked to any region", small) }
+    }
+    v.col("switches", ui.Box {}) { mut v =>
+        switch_row(mut v, "tags", "Tags", p.tags, Msg.Tags)
+        if p.clip.deep { switch_row(mut v, "spin", "Rotate slowly", p.spin, Msg.Spin) }
+    }
+    if p.cells is .None {
+        v.col("key", ui.Box { gap: 4.0 }) { mut v =>
+            for i in 0..p.clip.key.len() {
+                let e = p.clip.key[i]
+                if e.rgb == TAG && !p.tags { continue }
+                v.row("k$i", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.rect("dot", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(rgb_color(e.rgb, 1.0)) }) })
+                    v.text("name", shortened(e.label, 26), head)
+                }
+            }
+        }
+    }
+    if !p.filter_note.is_empty() { v.text("filter", shortened(p.filter_note, 36), small) }
+    v.row("home", ui.Box { h: .Fixed(36.0), align: .Center }) { mut v =>
+        v.on_click(Msg.Home)
+        v.text("label", "Open another folder...", text)
+    }
+}
+
+priv fn share_row(mut v: ui.View<Msg>, key: str, name: str, about: str, take: Take) {
+    let title = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(ink()) })
+    let small = text_style(mut v, 13.0, dim())
+    v.col(key, ui.Box { gap: 2.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 6.0, specified: true } }) { mut v =>
+        v.on_click(Msg.Export(take))
+        v.text("name", name, title)
+        v.text("about", about, small)
+    }
+}
+
+priv fn share_panel(mut v: ui.View<Msg>, p: Player) {
+    share_row(mut v, "picture", "Image", "This moment and angle, as a PNG", .Picture)
+    share_row(mut v, "growth", "Growth GIF", "First note to last, 10 seconds", .Growth)
+    if p.clip.deep { share_row(mut v, "turn", "Rotation GIF", "One full turn, loops", .Turn) }
+    switch_row(mut v, "names", "Include note names", p.names, Msg.Names)
+}
+
+/// The open panel, or the region names. Clicks and scrolling on a panel stay off the graph.
+priv fn side(mut v: ui.View<Msg>, p: Player) {
+    if p.menu is .Some(m) {
+        v.col("panel", ui.Box { w: .Fixed(PANEL_W), gap: 10.0, pad: ui.Insets { left: 16.0, top: 16.0, right: 16.0, bottom: 12.0, specified: true }, style: v.style(ui.Style { bg: .Some(panel_bg()), corners: .Rounded, radius: 12.0 }) }) { mut v =>
+            if m == .View { view_panel(mut v, p) } else { share_panel(mut v, p) }
+        }
+        v.on_input { move ev =>
+            match ev.kind {
+                .Down { .. } => ui.Reply.Take
+                .Wheel { .. } => ui.Reply.Take
+                _ => ui.Reply.Pass
+            }
+        }
+        return
+    }
+    let .Some(cells) = p.cells else { return }
+    v.col("cells", ui.Box { w: .Hug, align: .End }) { mut v =>
+        for r in 0..cells.seeds.len() {
+            let on = if p.pick is .Some(k) { k == r } else { true }
+            let text = text_style(mut v, 14.0, if on { ink() } else { dim().with_alpha(0.7) })
+            v.row("r$r", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 10.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0, specified: true } }) { mut v =>
+                v.on_click(Msg.Pick(r))
+                v.text("name", shortened(p.clip.meta.nodes[cells.seeds[r]].label, 28), text)
+                v.rect("dot", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(rgb_color(REGION_RGB[r], if on { 1.0 } else { 0.35 })) }) })
+            }
+        }
+        if p.pick is .Some(k) {
+            let text = text_style(mut v, 14.0, ui.Color.srgb(196, 178, 255, 1.0))
+            v.row("all", ui.Box { w: .Hug, h: .Fixed(36.0), align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0, specified: true } }) { mut v =>
+                v.on_click(Msg.Pick(k))
+                v.text("label", "Show all regions", text)
+            }
+        }
+    }
+}
+
+/// Everything over the graph. The middle stays clear: captions and panels keep to the sides, and
+/// playback is one line at the bottom.
 priv fn hud(mut v: ui.View<Msg>, p: Player, s: Shot, w: f32) {
     let (date, stats) = caption(p, s)
-    let title = v.style(ui.Style { font: ui.Font.sized(34.0, ui.FACE_SEMIBOLD), color: .Some(ink()) })
-    let muted = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(dim()) })
-    v.col("hud", ui.Box { h: .Fill, pad: ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 18.0, specified: true } }) { mut v =>
-        v.row("top", ui.Box { align: .Start }) { mut v =>
-            v.col("now", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+    let title = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), color: .Some(ink()) })
+    let muted = text_style(mut v, 13.0, dim())
+    v.col("hud", ui.Box { h: .Fill, pad: ui.Insets { left: 20.0, top: 16.0, right: 16.0, bottom: 14.0, specified: true } }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(40.0), align: .Start }) { mut v =>
+            v.col("now", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
                 v.text("date", date, title)
-                v.text("stats", stats, muted)
-                v.row("filters", ui.Box { w: .Hug, gap: 12.0, align: .Center, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
-                    ui.kit.button(mut v, "tags", if p.tags { "Hide tags" } else { "Show tags" }, ui.kit.ButtonStyle {}, .Dark, Msg.Tags)
-                    v.text("regions-label", "Regions", muted)
-                    ui.kit.segments(mut v, "regions", REGION_LABELS, p.regions, 190.0, .Dark) { i => Msg.Regions(i) }
-                    ui.kit.segments(mut v, "space", SPACE_LABELS, if p.clip.deep { 1 } else { 0 }, 100.0, .Dark) { i => Msg.Deep(i == 1) }
-                    ui.kit.button(mut v, "home", "Open another...", ui.kit.ButtonStyle {}, .Dark, Msg.Home)
-                }
-                v.row("share", ui.Box { w: .Hug, gap: 12.0, align: .Center }) { mut v =>
-                    ui.kit.button(mut v, "picture", "Save image...", ui.kit.ButtonStyle {}, .Dark, Msg.Export(.Picture))
-                    ui.kit.button(mut v, "growth", "Save growth GIF...", ui.kit.ButtonStyle {}, .Dark, Msg.Export(.Growth))
-                    if p.clip.deep { ui.kit.button(mut v, "turn", "Save rotation GIF...", ui.kit.ButtonStyle {}, .Dark, Msg.Export(.Turn)) }
-                    check(mut v, "names", "Names in exports", p.names, Msg.Names)
-                }
-                if !p.notice.is_empty() { v.text("notice", p.notice, muted) }
+                for i in 0..stats.len() { v.text("stat$i", stats[i], muted) }
             }
             v.space()
-            if p.cells is .Some(cells) { region_list(mut v, p, cells) } else { color_key(mut v, p, muted) }
+            if !p.idle {
+                menu_button(mut v, p, "view", "slider.horizontal.3", "View", .View)
+                menu_button(mut v, p, "share", "square.and.arrow.up", "Share", .Share)
+            }
+        }
+        if p.idle { return }
+        v.row("side", ui.Box { pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+            v.space()
+            side(mut v, p)
         }
         v.space()
-        v.row("bar", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-            ui.kit.button(mut v, "play", if p.playing { "Pause" } else { "Play" }, ui.kit.ButtonStyle {}, .Dark, Msg.Toggle)
-            ui.kit.segments(mut v, "speed", SPEED_LABELS, p.speed, 320.0, .Dark) { i => Msg.Speed(i) }
-            track(mut v, p, std.f32.max(120.0, w - 48.0 - 90.0 - 320.0 - 70.0 - 64.0 - 4.0 * 12.0 - (if p.clip.deep { 112.0 } else { 0.0 })))
-            ui.kit.button(mut v, "fit", "Fit", ui.kit.ButtonStyle {}, .Dark, Msg.Fit)
-            if p.clip.deep { ui.kit.button(mut v, "spin", if p.spin { "Stop spin" } else { "Spin" }, ui.kit.ButtonStyle {}, .Dark, Msg.Spin) }
-            v.text("fps", if p.fps > 0 { "${p.fps} fps" } else { "" }, muted)
+        if !p.notice.is_empty() { v.text("notice", p.notice, muted) }
+        v.row("bar", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+            symbol(mut v, "play", if p.playing { "pause.fill" } else { "play.fill" }, 16.0, .Some(raised()), Msg.Toggle)
+            track(mut v, p, std.f32.max(80.0, w - 36.0 - 40.0 - 48.0 - 40.0 - 3.0 * 12.0))
+            v.row("speed", ui.Box { w: .Fixed(48.0), h: .Fixed(40.0), align: .Center, justify: .Center }) { mut v =>
+                v.on_click(Msg.Speed((p.speed + 1) % SPEEDS.len()))
+                v.text("label", SPEED_LABELS[p.speed], muted)
+            }
+            symbol(mut v, "fit", "arrow.up.left.and.arrow.down.right", 15.0, .None, Msg.Fit)
         }
+    }
+}
+
+/// How far playback has got, for when the timeline is out of the way.
+priv fn hairline(mut v: ui.View<Msg>, p: Player, w: f32, h: f32) {
+    v.canvas("hairline", ui.Size { w, h }) { mut cx, _ =>
+        cx.line(ui.canvas.Pt.new(0.0, h - 1.0), ui.canvas.Pt.new(w * p.t, h - 1.0), ui.canvas.StrokeStyle { width: 2.0, ink: accent() })
     }
 }
 
@@ -756,6 +882,7 @@ pub fn draw_player(p: Player, mut v: ui.View<Msg>) {
         graph_layers(mut v, p, s, w, h)
         label_layer(mut v, p, s, w, h)
         hud(mut v, p, s, w)
+        if p.idle { hairline(mut v, p, w, h) }
     }
     v.on_input { move ev =>
         match ev.kind {
@@ -775,14 +902,30 @@ pub fn draw_player(p: Player, mut v: ui.View<Msg>) {
     v.key(.Char { ch: tag_key }, ui.Mods {}, Msg.Tags)
     let spin_key: u32 = 'r'
     v.key(.Char { ch: spin_key }, ui.Mods {}, Msg.Spin)
+    v.key(.Escape, ui.Mods {}, Msg.CloseMenu)
     v.key(.Right, ui.Mods {}, Msg.Step(0.01))
     v.key(.Left, ui.Mods {}, Msg.Step(-0.01))
 }
 
+/// Whether anything on screen changes with time alone.
+priv fn Player.lively(p: Player) -> bool { p.playing || p.spinning() || !p.notice.is_empty() }
+
 priv fn Player.spinning(p: Player) -> bool { p.spin && p.clip.deep }
 
+/// Shows a message for a few seconds, or clears it.
+pub fn Player.say(mut p: Player, text: str) {
+    p.notice = text.clone()
+    p.notice_age = 0.0
+}
+
+/// Somebody is there: bring the controls back.
+priv fn Player.stir(mut p: Player) {
+    p.still = 0.0
+    p.idle = false
+}
+
 priv fn Player.schedule(mut p: Player, mut cmds: ui.Cmds<Msg>) {
-    if (p.playing || p.spinning()) && !p.ticking {
+    if p.lively() && !p.ticking {
         p.ticking = true
         cmds.after(std.time.millis(TICK_MS), Msg.Tick)
     }
@@ -794,7 +937,6 @@ pub fn on_player(mut p: Player, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             p.ticking = false
             let now = std.perf.now_ns()
             if p.last_ns == 0 { p.last_ns = now }
-            if p.fps_since == 0 { p.fps_since = now }
             let dt = std.f32.min(0.1, (now - p.last_ns).to_f32() / 1_000_000_000.0)
             if p.spinning() && !p.dragging { p.orbit.yaw += dt * SPIN }
             if p.playing {
@@ -802,13 +944,11 @@ pub fn on_player(mut p: Player, msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 p.t = std.f32.min(1.0, p.t + dt * SPEEDS[p.speed] / (SECONDS * c.frames().to_f32() / c.meta.grow.to_f32()))
                 if p.t >= 1.0 { p.playing = false }
             }
-            if p.playing || p.spinning() {
-                p.fps_ticks += 1
-                if now - p.fps_since > 500_000_000 {
-                    p.fps = p.fps_ticks * 1_000_000_000 / (now - p.fps_since)
-                    p.fps_ticks = 0
-                    p.fps_since = now
-                }
+            p.still += dt
+            p.idle = p.playing && p.menu is .None && p.still > IDLE_AFTER
+            if !p.notice.is_empty() {
+                p.notice_age += dt
+                if p.notice_age > NOTICE_FOR { p.say("") }
             }
             p.last_ns = now
             p.schedule(mut cmds)
@@ -817,7 +957,6 @@ pub fn on_player(mut p: Player, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if !p.playing && p.t >= 1.0 { p.t = 0.0 }
             p.playing = !p.playing
             p.last_ns = std.perf.now_ns()
-            p.fps = 0
             p.schedule(mut cmds)
         }
         .Speed(i) => p.speed = std.num.min(i, SPEEDS.len() - 1)
@@ -862,6 +1001,8 @@ pub fn on_player(mut p: Player, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Grab { x, y, w, h, pan } => {
             p.panning = pan
+            p.menu = .None
+            p.stir()
             if !p.clip.deep || pan {
                 p.cam = p.cam_for(w, h)
                 p.orbit = p.orbit_now()
@@ -872,6 +1013,7 @@ pub fn on_player(mut p: Player, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             p.mouse = .Some((x, y))
         }
         .Point { x, y } => {
+            p.stir()
             if p.dragging && p.mouse is .Some((ox, oy)) {
                 if p.clip.deep && p.panning {
                     let k = focal_for(p.side) / p.orbit.dist
@@ -889,6 +1031,11 @@ pub fn on_player(mut p: Player, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             p.mouse = .None
             p.dragging = false
         }
+        .Open(m) => {
+            p.menu = if p.menu == Option<Menu>.Some(m) { .None } else { .Some(m) }
+            p.stir()
+        }
+        .CloseMenu => p.menu = .None
         .Names => p.names = !p.names
         _ => ()
     }
