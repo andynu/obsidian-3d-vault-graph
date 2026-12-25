@@ -1,0 +1,110 @@
+namespace vaultgraph
+
+/// A test card with far more than 256 colours on the app's background.
+priv fn card(shift: u64) -> image.Image {
+    let px: Vec<u8> = []
+    for y in 0..60u64 {
+        for x in 0..80u64 {
+            if y < 20 { px.push_bytes([BG_R, BG_G, BG_B, 255]); continue }
+            px.push_bytes([(x * 3 + shift).to_u8(), (y * 4).to_u8(), ((x + y) % 64 * 4).to_u8(), 255])
+        }
+    }
+    image.Image { w: 80, h: 60, pixels: px }
+}
+
+test "quantizing leaves at most 256 colours, close to the originals, and the background exact" {
+    let was = card(0)
+    let img = card(0)
+    quantize(mut img, [BG_R, BG_G, BG_B])
+    let seen: Map<u32, bool> = Map.new()
+    let off: u64 = 0
+    for i in 0..4800u64 {
+        let c = (img.pixels[i * 4].to_u32() << 16) | (img.pixels[i * 4 + 1].to_u32() << 8) | img.pixels[i * 4 + 2].to_u32()
+        seen.insert(c, true)
+        for k in 0..3u64 { off += (img.pixels[i * 4 + k].to_i64() - was.pixels[i * 4 + k].to_i64()).abs().to_u64() }
+    }
+    assert seen.len() <= 256 && seen.len() > 100
+    assert off / (4800 * 3) < 8
+    assert img.pixels[0] == BG_R && img.pixels[1] == BG_G && img.pixels[2] == BG_B
+}
+
+test "an animation reads back frame for frame, with its timing, looping forever" {
+    let g = GifWriter.new(80, 60)
+    let frames: Vec<image.Image> = [card(0), card(9), card(18)]
+    for i in 0..3u64 {
+        let f = image.Image { w: 80, h: 60, pixels: frames[i].pixels.clone() }
+        quantize(mut f, [BG_R, BG_G, BG_B])
+        g.add(f, if i == 2 { 300 } else { 7 })?
+        frames[i] = move f
+    }
+    let bytes = g.finish()
+    // Repeat count 0 is forever.
+    assert bytes.view_of()[13..32] == b"\x21\xFF\x0BNETSCAPE2.0\x03\x01\x00\x00\x00"
+    let r = image.gif_open(bytes, image.Caps.default())?
+    for i in 0..3u64 {
+        let .Some(f) = image.gif_next(bytes, mut r)? else { assert false; return }
+        assert f.delay_ms == (if i == 2 { 3000 } else { 70 })
+    }
+    assert image.gif_next(bytes, mut r)? is .None
+    // `decode` reads the first frame, which pins down where its own colour table goes.
+    assert image.decode(bytes, image.Caps.default())?.pixels == frames[0].pixels
+}
+
+test "a rotation stays on the finished graph and turns exactly once" {
+    let first = Take.Turn.pose(0, 0.3, 0.6)
+    assert first.t == 1.0 && first.yaw == 0.6
+    let step = Take.Turn.pose(1, 0.3, 0.6).yaw - first.yaw
+    // One more step from the last frame lands on the first.
+    let last = Take.Turn.pose(TURN_FRAMES - 1, 0.3, 0.6).yaw
+    assert std.f32.abs(last + step - first.yaw - TAU) < 0.001
+}
+
+test "a growth runs from the first note to the last, and a picture is the moment shown" {
+    assert Take.Growth.pose(0, 0.3, 0.6).t == 0.0
+    assert Take.Growth.pose(GROWTH_FRAMES - 1, 0.3, 0.6).t == 1.0
+    assert Take.Picture.pose(0, 0.3, 0.6) == Pose { t: 0.3, yaw: 0.6 }
+}
+
+test "the save panel starts an export, and cancelling either changes nothing" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
+        let d = Desk { player: .Some(deep_player()), title: "notes" }
+        let _ = turn(mut d, Msg.Export(.Turn))
+        let _ = turn(mut d, Msg.Work)
+        assert d.film is .None
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/out/spin.gif"))
+        let _ = turn(mut d, Msg.Export(.Turn))
+        let _ = turn(mut d, Msg.Work)
+        assert (if d.film is .Some(f) { f.path == "/out/spin.gif" && f.take == .Turn } else { false })
+        let calls = ui.desktop.MemoryDesktopCtrl.save_calls()
+        assert calls[1].default_name == Option<str>.Some("notes rotation.gif")
+        let _ = turn(mut d, Msg.Cancel)
+        assert d.film is .None && d.player is .Some
+    }
+}
+
+/// The texts and strokes in an export of `p`.
+priv fn poster_parts(p: Player) -> (str, u64) {
+    let w = ui.Scene.open<Msg>(64, 800.0, 500.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(p, mut sh, ui.OutlineText {}, draw_poster)
+    (std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of()), w.slab.v.decl.strokes.len())
+}
+
+test "an export names notes only when asked, and draws walls only with regions on" {
+    provide { std.tasks.PoolTasks } {
+        let p = deep_player()
+        p.t = 1.0
+        send(mut p, Msg.Regions(1))
+        send(mut p, Msg.Pick(0))
+        p.clip.meta.nodes[0].label = "secret"
+        p.clip.meta.nodes[1].label = "secret"
+        p.clip.meta.nodes[2].label = "secret"
+        assert !poster_parts(p).0.contains("secret")
+        send(mut p, Msg.Names)
+        assert poster_parts(p).0.contains("secret")
+        send(mut p, Msg.Pick(0))
+        let walled = poster_parts(p).1
+        send(mut p, Msg.Regions(0))
+        assert poster_parts(p).1 < walled
+    }
+}

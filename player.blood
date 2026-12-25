@@ -37,7 +37,11 @@ const REGION_RGB: [u32; 12] = [
 
 priv fn region_rgb(r: u64) -> u32 { if r == NO_REGION { GONE } else { REGION_RGB[r] } }
 
-priv fn bg() -> ui.Color { ui.Color.srgb(17, 19, 24, 1.0) }
+const BG_R: u8 = 17
+const BG_G: u8 = 19
+const BG_B: u8 = 24
+
+priv fn bg() -> ui.Color { ui.Color.srgb(BG_R, BG_G, BG_B, 1.0) }
 priv fn ink() -> ui.Color { ui.Color.srgb(226, 228, 233, 1.0) }
 priv fn dim() -> ui.Color { ui.Color.srgb(150, 156, 168, 1.0) }
 priv fn line_ink() -> ui.Color { ui.Color.srgb(48, 53, 64, 1.0) }
@@ -189,6 +193,8 @@ pub enum Msg {
     WantTags
     WantUnwritten
     Deep(bool)
+    Export(Take)
+    Names
 }
 
 pub struct Player {
@@ -218,6 +224,8 @@ pub struct Player {
     pub shown: Vec<bool>
     /// Something to tell the user about this graph, or empty.
     pub notice: str = ""
+    /// Exports show note names. Off at first: a picture to share shouldn't give them away unasked.
+    pub names: bool = false
     /// The camera's path while one region is shown alone; otherwise empty.
     priv focus: Vec<Framing> = []
     pub mouse: Option<(f32, f32)> = .None
@@ -705,6 +713,12 @@ priv fn hud(mut v: ui.View<Msg>, p: Player, s: Shot, w: f32) {
                     ui.kit.segments(mut v, "space", SPACE_LABELS, if p.clip.deep { 1 } else { 0 }, 100.0, .Dark) { i => Msg.Deep(i == 1) }
                     ui.kit.button(mut v, "home", "Open another...", ui.kit.ButtonStyle {}, .Dark, Msg.Home)
                 }
+                v.row("share", ui.Box { w: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                    ui.kit.button(mut v, "picture", "Save image...", ui.kit.ButtonStyle {}, .Dark, Msg.Export(.Picture))
+                    ui.kit.button(mut v, "growth", "Save growth GIF...", ui.kit.ButtonStyle {}, .Dark, Msg.Export(.Growth))
+                    if p.clip.deep { ui.kit.button(mut v, "turn", "Save rotation GIF...", ui.kit.ButtonStyle {}, .Dark, Msg.Export(.Turn)) }
+                    check(mut v, "names", "Names in exports", p.names, Msg.Names)
+                }
                 if !p.notice.is_empty() { v.text("notice", p.notice, muted) }
             }
             v.space()
@@ -722,20 +736,24 @@ priv fn hud(mut v: ui.View<Msg>, p: Player, s: Shot, w: f32) {
     }
 }
 
+/// The links, nodes and walls, on as many canvases as they need.
+priv fn graph_layers(mut v: ui.View<Msg>, p: Player, s: Shot, w: f32, h: f32) {
+    let ms = marks(p, s, w, h)
+    let per = ui.canvas.CTX_STROKES
+    for ci in 0..(ms.len() + per - 1) / per {
+        let from = ci * per
+        let to = std.num.min(ms.len(), from + per)
+        v.canvas("g$ci", ui.Size { w, h }) { mut cx, _ => paint_marks(mut cx, ms.view_of()[from..to]) }
+    }
+}
+
 pub fn draw_player(p: Player, mut v: ui.View<Msg>) {
     let vp = v.vp()
     let w = vp.w
     let h = vp.h
     let s = shot(p, w, h)
-    let ms = marks(p, s, w, h)
-    let per = ui.canvas.CTX_STROKES
-    let chunks = (ms.len() + per - 1) / per
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(bg()) }) }) { mut v =>
-        for ci in 0..chunks {
-            let from = ci * per
-            let to = std.num.min(ms.len(), from + per)
-            v.canvas("g$ci", ui.Size { w, h }) { mut cx, _ => paint_marks(mut cx, ms.view_of()[from..to]) }
-        }
+        graph_layers(mut v, p, s, w, h)
         label_layer(mut v, p, s, w, h)
         hud(mut v, p, s, w)
     }
@@ -871,6 +889,7 @@ pub fn on_player(mut p: Player, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             p.mouse = .None
             p.dragging = false
         }
+        .Names => p.names = !p.names
         _ => ()
     }
 }

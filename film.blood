@@ -1,0 +1,155 @@
+namespace vaultgraph
+
+// Exports for sharing: the picture on screen, the growth as a GIF, or one turn of the finished 3D
+// graph as a GIF. Frames are drawn on the GPU to a hidden surface of a fixed size, so the window's
+// size doesn't matter, and without the controls.
+
+/// Export size in points. A picture has two pixels per point, a GIF frame one.
+const PICTURE_W: f32 = 1280.0
+const PICTURE_H: f32 = 800.0
+const GIF_W: f32 = 800.0
+const GIF_H: f32 = 500.0
+/// Hundredths of a second per GIF frame.
+const GIF_DELAY: u64 = 7
+/// How long the finished graph holds at the end of the growth.
+const HOLD_DELAY: u64 = 300
+const GROWTH_FRAMES: u64 = 150
+const TURN_FRAMES: u64 = 120
+
+@derive(Copy, Eq)
+pub enum Take {
+    Picture
+    Growth
+    Turn
+}
+
+/// An export under way.
+pub struct Film {
+    pub take: Take
+    pub path: str
+    pub done: u64
+    gif: GifWriter
+}
+
+pub fn Take.frames(t: Take) -> u64 {
+    match t {
+        .Picture => 1
+        .Growth => GROWTH_FRAMES
+        .Turn => TURN_FRAMES
+    }
+}
+
+pub fn Take.file_name(t: Take, stem: str) -> str {
+    match t {
+        .Picture => "$stem.png"
+        .Growth => "$stem growth.gif"
+        .Turn => "$stem rotation.gif"
+    }
+}
+
+pub fn Film.new(take: Take, path: str) -> Film {
+    Film { take, path: path.clone(), done: 0, gif: GifWriter.new(GIF_W.to_u64(), GIF_H.to_u64()) }
+}
+
+pub fn Film.finished(f: Film) -> bool { f.done >= f.take.frames() }
+
+pub fn Film.progress(f: Film) -> f32 { f.done.to_f32() / f.take.frames().to_f32() }
+
+/// What the camera and the clock do in one frame of an export.
+@derive(Copy, Eq)
+pub struct Pose {
+    pub t: f32
+    pub yaw: f32
+}
+
+pub fn Take.pose(take: Take, i: u64, t: f32, yaw: f32) -> Pose {
+    match take {
+        .Picture => Pose { t, yaw }
+        .Growth => {
+            let x = i.to_f32() / (GROWTH_FRAMES - 1).to_f32()
+            Pose { t: x, yaw: yaw + SPIN * x * (GROWTH_FRAMES * GIF_DELAY).to_f32() / 100.0 }
+        }
+        // The frame after the last would equal the first, so the loop has no seam.
+        .Turn => Pose { t: 1.0, yaw: yaw + TAU * i.to_f32() / TURN_FRAMES.to_f32() }
+    }
+}
+
+/// The graph with a date line and nothing to click.
+pub fn draw_poster(p: Player, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let s = shot(p, vp.w, vp.h)
+    let (date, stats) = caption(p, s)
+    // Sizes follow the frame, so a small GIF isn't mostly heading.
+    let big = std.f32.max(20.0, vp.w * 0.026)
+    let title = v.style(ui.Style { font: ui.Font.sized(big, ui.FACE_SEMIBOLD), color: .Some(ink()) })
+    let muted = v.style(ui.Style { font: ui.Font.sized(std.f32.max(12.0, big * 0.42), ui.FACE_REGULAR), color: .Some(dim()) })
+    v.stack("poster", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(bg()) }) }) { mut v =>
+        graph_layers(mut v, p, s, vp.w, vp.h)
+        if p.names { label_layer(mut v, p, s, vp.w, vp.h) }
+        v.col("caption", ui.Box { h: .Fill, gap: 4.0, pad: ui.Insets { left: big, top: big * 0.8, right: big, bottom: big, specified: true } }) { mut v =>
+            v.text("date", date, title)
+            v.text("stats", stats, muted)
+            // A region is called after a note, so its name follows the same choice as the labels.
+            if p.names && p.pick is .Some(r) && p.cells is .Some(c) { v.text("region", p.clip.meta.nodes[c.seeds[r]].label, muted) }
+        }
+    }
+}
+
+/// Draws `p` on the hidden surface and reads it back.
+priv fn expose(p: Player, mut lens: ui.Window, w: f32, h: f32) -> Option<image.Image> needs { ui.WindowHost } {
+    // A new scene, so nothing carries over from the frame before.
+    let scene = ui.Scene.open<Msg>(64, w, h)
+    let kind = scene.step_host_with(p, mut lens, draw_poster)
+    let _ = lens.present_offscreen(mut scene, kind, false)
+    let size = lens.pixel_size()
+    if size.is_empty() { return .None }
+    let px: Vec<u8> = Vec.filled(size.byte_len(), 0)
+    let dst = px.view_of_mut()
+    if lens.read_pixels(mut dst) != size.byte_len() { return .None }
+    let i: u64 = 0
+    while i < dst.len() {
+        let b = dst[i]
+        dst[i] = dst[i + 2]
+        dst[i + 2] = b
+        dst[i + 3] = 255
+        i += 4
+    }
+    .Some(image.Image { w: size.w, h: size.h, pixels: px })
+}
+
+/// The hidden surface an export of this kind draws on.
+pub fn open_lens(take: Take) -> ui.Window needs { ui.WindowHost } {
+    if take == .Picture {
+        ui.Window.open(PICTURE_W, PICTURE_H, "export", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+    } else {
+        ui.Window.open(GIF_W, GIF_H, "export", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+    }
+}
+
+/// Draws the next frame of the export. Returns the file's bytes after the last, and `.None` before.
+/// `p` is posed for the frame and then put back.
+pub fn Film.advance(mut f: Film, mut p: Player, mut lens: ui.Window) -> Option<Vec<u8>> needs { ui.WindowHost } fails { image.Error } {
+    let (t, orbit, cam, mouse) = (p.t, p.orbit, p.cam, p.mouse)
+    let pose = f.take.pose(f.done, t, orbit.yaw)
+    let (w, h) = if f.take == .Picture { (PICTURE_W, PICTURE_H) } else { (GIF_W, GIF_H) }
+    p.t = pose.t
+    p.orbit.yaw = pose.yaw
+    p.mouse = .None
+    // A flat zoom is in points, so it has to shrink with the frame.
+    p.cam.k = cam.k * w / PICTURE_W
+    let got = expose(p, mut lens, w, h)
+    p.t = t
+    p.orbit = orbit
+    p.cam = cam
+    p.mouse = mouse
+    let .Some(img) = move got else { fail image.Error.Unsupported }
+    f.done += 1
+    if f.take == .Picture { return .Some(image.png_encode(img)?) }
+    quantize(mut img, [BG_R, BG_G, BG_B])
+    let last = f.done == f.take.frames()
+    f.gif.add(img, if last && f.take == .Growth { HOLD_DELAY } else { GIF_DELAY })?
+    if !last { return .None }
+    let gif = move f.gif
+    f.gif = GifWriter.new(1, 1)
+    .Some(gif.finish())
+}

@@ -1,0 +1,161 @@
+namespace vaultgraph
+
+// Animated GIFs. `image.gif_encode` writes one frame of at most 256 colours; this picks the colours
+// and strings such frames together. Every frame carries its own colour table.
+
+/// Colours are counted in cells of 6 bits per channel, fine enough to keep faint lines on a dark
+/// background apart.
+const CELLS: u64 = 262144
+
+pub struct GifWriter {
+    pub out: Vec<u8>
+    pub frames: u64
+}
+
+priv fn word(mut out: Vec<u8>, v: u64) {
+    out.push((v % 256).to_u8())
+    out.push((v / 256 % 256).to_u8())
+}
+
+/// Starts an animation that repeats forever.
+pub fn GifWriter.new(w: u64, h: u64) -> GifWriter {
+    let out: Vec<u8> = []
+    out.push_bytes(b"GIF89a")
+    word(mut out, w)
+    word(mut out, h)
+    // No global colour table, background 0, square pixels.
+    out.push_bytes(b"\x00\x00\x00")
+    out.push_bytes(b"\x21\xFF\x0BNETSCAPE2.0\x03\x01\x00\x00\x00")
+    GifWriter { out, frames: 0 }
+}
+
+/// Appends a frame shown for `delay` hundredths of a second.
+pub fn GifWriter.add(mut g: GifWriter, frame: image.Image, delay: u64) fails { image.Error } {
+    // One opaque frame from `gif_encode`: 13 bytes of header, the colour table, 10 bytes of image
+    // descriptor, the pixels, and a closing byte.
+    let one = image.gif_encode(frame)?
+    let bits = (one[10] % 8).to_u64()
+    let table: u64 = 3 << (bits + 1)
+    let pixels = 13 + table + 10
+    g.out.push_bytes(b"\x21\xF9\x04\x04")
+    word(mut g.out, delay)
+    g.out.push_bytes(b"\x00\x00")
+    g.out.push_bytes(one.view_of()[13 + table..pixels - 1])
+    // The table moves from the file's header to this frame.
+    g.out.push((0x80 + bits).to_u8())
+    g.out.push_bytes(one.view_of()[13..13 + table])
+    g.out.push_bytes(one.view_of()[pixels..one.len() - 1])
+    g.frames += 1
+}
+
+pub fn GifWriter.finish(move g: GifWriter) -> Vec<u8> {
+    g.out.push(0x3B)
+    move g.out
+}
+
+/// The colours in one box of the median cut.
+@derive(Copy)
+priv struct Shade {
+    cell: u64
+    n: u64
+    rgb: [u64; 3]
+}
+
+@derive(Copy)
+priv struct Range {
+    from: u64
+    to: u64
+    /// Summed squared error along the widest channel, the box to split next has the most.
+    worth: f64
+    channel: u64
+}
+
+priv fn measure(shades: Vec<Shade>, from: u64, to: u64) -> Range {
+    let best = Range { from, to, worth: 0.0, channel: 0 }
+    if to - from < 2 { return best }
+    for c in 0..3u64 {
+        let n: f64 = 0.0
+        let sum: f64 = 0.0
+        let sq: f64 = 0.0
+        for i in from..to {
+            let k = shades[i].n.to_f64()
+            let v = shades[i].rgb[c].to_f64()
+            n += k
+            sum += v * k
+            sq += v * v * k
+        }
+        let worth = sq - sum * sum / n
+        if worth > best.worth { best = Range { from, to, worth, channel: c } }
+    }
+    best
+}
+
+priv fn cell_of(r: u8, g: u8, b: u8) -> u64 { (r.to_u64() >> 2 << 12) | (g.to_u64() >> 2 << 6) | (b.to_u64() >> 2) }
+
+/// Reduces an opaque image to at most 256 colours, by median cut. `keep` stays exactly as it is, so
+/// a flat background can't shimmer from frame to frame.
+pub fn quantize(mut img: image.Image, keep: [u8; 3]) {
+    let count: Vec<u32> = Vec.filled(CELLS, 0)
+    let sum: Vec<u32> = Vec.filled(CELLS * 3, 0)
+    let px = img.pixels.view_of_mut()
+    let n = px.len() / 4
+    let used: Vec<u64> = []
+    for i in 0..n {
+        let (r, g, b) = (px[i * 4], px[i * 4 + 1], px[i * 4 + 2])
+        if r == keep[0] && g == keep[1] && b == keep[2] { continue }
+        let c = cell_of(r, g, b)
+        if count[c] == 0 { used.push(c) }
+        count[c] += 1
+        sum[c * 3] += r.to_u32()
+        sum[c * 3 + 1] += g.to_u32()
+        sum[c * 3 + 2] += b.to_u32()
+    }
+    if used.is_empty() { return }
+    let shades: Vec<Shade> = []
+    for c in used {
+        let k = count[c].to_u64()
+        shades.push(Shade { cell: c, n: k, rgb: [sum[c * 3].to_u64() / k, sum[c * 3 + 1].to_u64() / k, sum[c * 3 + 2].to_u64() / k] })
+    }
+    let boxes: Vec<Range> = [measure(shades, 0, shades.len())]
+    // One of the 256 is `keep`.
+    while boxes.len() < 255 {
+        let at: u64 = 0
+        for i in 0..boxes.len() {
+            if boxes[i].worth > boxes[at].worth { at = i }
+        }
+        let b = boxes[at]
+        if b.worth <= 0.0 { break }
+        let part: [Shade] = std.Vec.slice_mut(mut shades, b.from, b.to)
+        std.slice.sort_by(mut part) { x, y => x.rgb[b.channel].cmp(y.rgb[b.channel]) }
+        // Cut at the mean, which separates a few bright pixels from many dark ones.
+        let total: u64 = 0
+        let weight: u64 = 0
+        for i in b.from..b.to {
+            total += shades[i].n
+            weight += shades[i].n * shades[i].rgb[b.channel]
+        }
+        let mid = b.from + 1
+        while mid < b.to - 1 && shades[mid].rgb[b.channel] * total <= weight { mid += 1 }
+        boxes[at] = measure(shades, b.from, mid)
+        boxes.push(measure(shades, mid, b.to))
+    }
+    let to: Vec<u32> = Vec.filled(CELLS, 0)
+    for b in boxes {
+        let k: u64 = 0
+        let s: [u64; 3] = [0, 0, 0]
+        for i in b.from..b.to {
+            k += shades[i].n
+            for c in 0..3u64 { s[c] += shades[i].rgb[c] * shades[i].n }
+        }
+        let rgb = ((s[0] / k) << 16 | (s[1] / k) << 8 | (s[2] / k)).to_u32()
+        for i in b.from..b.to { to[shades[i].cell] = rgb }
+    }
+    for i in 0..n {
+        let (r, g, b) = (px[i * 4], px[i * 4 + 1], px[i * 4 + 2])
+        if r == keep[0] && g == keep[1] && b == keep[2] { continue }
+        let v = to[cell_of(r, g, b)]
+        px[i * 4] = (v >> 16).to_u8()
+        px[i * 4 + 1] = (v >> 8 & 255).to_u8()
+        px[i * 4 + 2] = (v & 255).to_u8()
+    }
+}
